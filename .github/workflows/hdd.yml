@@ -1,0 +1,95 @@
+name: Scanline HDD
+on:
+  workflow_dispatch:
+  push:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Descargar codigo
+        run: git clone --depth 1 --branch v2.3.11 https://github.com/joeltco/scanline.git src
+      - name: Cambiar SD por HDD
+        working-directory: src
+        run: |
+          cat > ../hdd.py <<'PY'
+          from pathlib import Path
+
+          def sub(path, old, new, count=1):
+              p = Path(path)
+              s = p.read_text()
+              assert s.count(old) == count, (path, old, s.count(old))
+              p.write_text(s.replace(old, new))
+
+          Path('source/hdd.h').write_text('''#pragma once
+          #include <fat.h>
+          #include <ogc/usbstorage.h>
+          #include <stdbool.h>
+          #include <unistd.h>
+          /* The USB disk is mounted as "sd" so every sd:/ path keeps working.
+             Retry because hard disks take a few seconds to spin up. */
+          static inline bool hdd_mount(void) {
+            for (int i = 0; i < 30; i++) {
+              if (fatMountSimple("sd", &__io_usbstorage)) return true;
+              usleep(500000);
+            }
+            return false;
+          }
+          ''')
+
+          mount = 'fatMountSimple("sd", &__io_wiisd)'
+          sub('source/main.c', mount, 'hdd_mount()', 4)
+          sub('source/main.c', '#include "app_booter_bin.h"', '#include "app_booter_bin.h"\n#include "hdd.h"')
+          sub('bootstrap/main.c', mount, 'hdd_mount()')
+          sub('bootstrap/main.c', '#include "launch.h"', '#include "launch.h"\n#include "hdd.h"')
+
+          # Launched programs know the disk as usb:, not sd:
+          sub('source/main.c', '/* The libogc CRT copies commandLine and builds argv itself. */',
+          '''static size_t usb_args(char *out, const char *in, size_t len)
+          {
+          	size_t n = 0;
+          	for (size_t i = 0; i < len; ) {
+          		const char *s = in + i;
+          		size_t l = strlen(s);
+          		i += l + 1;
+          		if (!strncmp(s, "sd:/", 4)) { memcpy(out + n, "usb:/", 5); n += 5; s += 4; l -= 4; }
+          		memcpy(out + n, s, l);
+          		n += l;
+          		out[n++] = 0;
+          	}
+          	out[n] = 0;
+          	return n;
+          }
+
+          /* The libogc CRT copies commandLine and builds argv itself. */''')
+          sub('source/main.c', 'a->length = cmd->length + 1;', 'a->length = usb_args(a->commandLine, cmd->bytes, cmd->length) + 1;')
+          sub('source/main.c', '\t\tmemcpy(a->commandLine, cmd->bytes, a->length);\n', '')
+
+          for cfg in Path('defaults').rglob('*.cfg'):
+              cfg.write_text(cfg.read_text().replace('"sd:/', '"usb:/'))
+          sub('scripts/defaults.py', """if ' = "sd:/' in line:""", """if ' = "usb:/' in line:""")
+          sub('scripts/defaults.py', "line.split('sd:/')[1]", "line.split('usb:/')[1]")
+          PY
+          python3 ../hdd.py
+      - name: Compilar y firmar
+        working-directory: src
+        run: |
+          pip install cryptography
+          openssl ecparam -name prime256v1 -genkey -noout -out ../key.pem
+          chmod 600 ../key.pem
+          openssl ec -in ../key.pem -pubout -out release.pub
+          sed -i 's/podman run --rm --userns=keep-id/docker run --rm --user "$(id -u):$(id -g)" -e HOME=\/tmp/; s/--network=none //' build.sh
+          bash build.sh
+          python3 scripts/sign.py ../key.pem
+      - name: Armar ZIP
+        run: |
+          curl -fL -o sd.zip https://github.com/joeltco/scanline/releases/download/v2.3.11/Scanline-2.3.11-SD.zip
+          unzip -q sd.zip -d out
+          cp src/boot.dol out/apps/menu240/boot.dol
+          cp src/dist/scanline.dol out/apps/menu240/factory.dol
+          cp src/dist/scanline.sig out/apps/menu240/factory.sig
+          sed -i 's#"sd:/#"usb:/#g' out/apps/retroarch-*/retroarch.cfg
+          cd out && zip -qr ../Scanline-HDD.zip .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Scanline-HDD
+          path: Scanline-HDD.zip
