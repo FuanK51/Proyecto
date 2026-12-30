@@ -4,7 +4,7 @@ on:
   push:
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     steps:
       - name: Descargar codigo
         run: git clone --depth 1 --branch v2.3.11 https://github.com/joeltco/scanline.git src
