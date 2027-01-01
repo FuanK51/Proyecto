@@ -547,6 +547,55 @@ jobs:
               for k, v in es.items():
                   s = s.replace('"%s"' % k, '"%s"' % v)
               p.write_text(s)
+          
+          # ===== v8: descargar solo la carpeta actual =====
+          sub(M, 'A_ENGINES, A_OPCIONES };', 'A_ENGINES, A_OPCIONES, A_ART_AQUI };')
+          p = Path(A); s = p.read_text()
+          s = s.replace('static int core;\n', 'static int core;\nint art_solo_core = -1;\nchar art_actual[32];\nconst char *art_carpeta(int i);\n')
+          s = s.replace('  art.checked++;\n', '  art.checked++;\n  snprintf(art_actual, sizeof art_actual, "%.28s", strrchr(path, \'/\') + 1);\n', 1)
+          # Menos pausa entre descargas: de 1 s a 0.1 s
+          assert s.count('j < 20 && !art.stop') == 1
+          s = s.replace('j < 20 && !art.stop', 'j < 2 && !art.stop')
+          old = 'for (core = 0; core < CORES && !art.stop && !art.result; core++) {'
+          assert s.count(old) == 1
+          s = s.replace(old, '''if (art_solo_core >= 0 && systems_art[art_solo_core]) {
+              const char *ruta;
+              core = art_solo_core;
+              for (int i = 0; !art.stop && !art.result && (ruta = art_carpeta(i)); i++)
+                visit(ruta, NULL);
+            }
+            for (core = art_solo_core >= 0 ? CORES : 0; core < CORES && !art.stop && !art.result; core++) {''')
+          p.write_text(s)
+          sub(M, 'static void opciones_cargar(void)', '''extern int art_solo_core;
+          const char *art_carpeta(int i)
+          {
+          	const list_t *l = &lists[T_GAMES];
+          	for (int j = 0; j < l->n; j++)
+          		if (l->e[j].action == A_GAME && !i--) return l->e[j].path;
+          	return NULL;
+          }
+          static void opciones_cargar(void)''')
+          sub(M, 'bgm_end_scan();\n\t\tif (l->n > first', '''if (core != PCFPS && core != HOMEBREW) {
+          			entry_t *d = add_entry(l);
+          			if (d) {
+          				d->action = A_ART_AQUI;
+          				strcpy(d->name, "[ BAJAR IMAGENES ]");
+          				strcpy(d->detail, "SOLO ESTA CARPETA");
+          				strcpy(d->tag, ">");
+          				d->tag_color = C_GOLD;
+          			}
+          		}
+          		bgm_end_scan();
+          		if (l->n > first''')
+          sub(M, 'if (e->action == A_ART) { art_dialog(); return; }', '''if (e->action == A_ART) { art_solo_core = -1; art_dialog(); return; }
+              if (e->action == A_ART_AQUI) { art_solo_core = library; art_dialog(); art_solo_core = -1; return; }''')
+          # Las carpetas y los botones van primero en la lista
+          sub(M, '(x->action == A_FOLDER) != (y->action == A_FOLDER)) return x->action == A_FOLDER ? -1 : 1;',
+              '(x->action == A_FOLDER || x->action == A_ART_AQUI) != (y->action == A_FOLDER || y->action == A_ART_AQUI)) return x->action == A_GAME ? 1 : -1;')
+          sub('source/art_ui.h', '"TODOS LOS SISTEMAS"', 'art_solo_core >= 0 ? "SOLO ESTA CARPETA" : "TODOS LOS SISTEMAS"')
+          sub('source/art_ui.h', '      snprintf(line, sizeof line, "%d REVISADOS', '''      if (running) narrow_center_in(x, 200, y + 34, art_actual, C_GOLD);
+                snprintf(line, sizeof line, "%d REVISADOS''')
+          sub('source/art_ui.h', 'static void art_dialog(void) {', 'extern char art_actual[32];\nextern int art_solo_core;\nstatic void art_dialog(void) {')
           PY
           python3 ../hdd.py
       - name: Compilar y firmar
@@ -567,8 +616,8 @@ jobs:
           cp src/dist/scanline.dol out/apps/menu240/factory.dol
           cp src/dist/scanline.sig out/apps/menu240/factory.sig
           sed -i 's#"sd:/#"usb:/#g' out/apps/retroarch-*/retroarch.cfg
-          cd out && zip -qr ../Scanline-HDD-v7.zip .
+          cd out && zip -qr ../Scanline-HDD-v8.zip .
       - uses: actions/upload-artifact@v4
         with:
-          name: Scanline-HDD-v7
-          path: Scanline-HDD-v7.zip
+          name: Scanline-HDD-v8
+          path: Scanline-HDD-v8.zip
