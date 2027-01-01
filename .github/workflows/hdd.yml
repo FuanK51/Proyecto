@@ -1107,7 +1107,16 @@ jobs:
           #define SEND_MAX 1024 /* libogc pierde datos en envios grandes sin bloqueo */
           static int s_err(int r) { return r; }
           static int s_socket(void) { return net_socket(AF_INET, SOCK_STREAM, IPPROTO_IP); }
-          static void s_close(int *s) { if (*s >= 0) net_close(*s); *s = -1; }
+          /* IOS corta la conexion (y pierde datos) si se cierra un socket sin bloqueo:
+             hay que volverlo a modo bloqueante antes, como hace ftpii. */
+          static void s_close(int *s) {
+          	if (*s >= 0) {
+          		u32 off = 0;
+          		net_ioctl(*s, FIONBIO, &off);
+          		net_close(*s);
+          	}
+          	*s = -1;
+          }
           static int s_nonblock(int s) { u32 one = 1; return net_ioctl(s, FIONBIO, &one); }
           static int s_recv(int s, void *b, int n) { return s_err(net_recv(s, b, n, 0)); }
           static int s_send(int s, const void *b, int n) { return s_err(net_send(s, b, n, 0)); }
@@ -1311,8 +1320,7 @@ jobs:
           			return false;
           		}
           		s_nonblock(c);
-          		s->data = c;
-          		s_close(&s->pasv);
+          		s->data = c; /* el puerto pasivo se cierra al terminar, despues de los datos */
           		s->last = now_ms();
           	}
           	if (s->xfer == X_STOR) {
@@ -1681,6 +1689,188 @@ jobs:
               'if (browse_on && browsable(core)) { if (has_games(core, path, depth+1) && !visit(path, "/")) break; continue; }')
           # Nombre nuevo para no usar listas guardadas que aun muestran carpetas vacias
           sub(L, '%08x.txt', '%08x-v2.txt', 2)
+          # ===== GameCube: Nintendont oficial usa la version 0x0A de configuracion =====
+          M = 'source/main.c'
+          A = 'source/art.c'
+          sub(M, 'n.version = 0x0000000B;', 'n.version = 0x0000000A;')
+
+          # ===== Elegir a mano la imagen de un juego (+ / Y) =====
+          sub(A, 'static int visit(const char *path, const char *title) {\n  if (art.stop)',
+          r'''const char *art_forzado_ruta;
+          char art_forzado_nombre[200];
+
+          typedef struct { char nombre[200]; int puntos; } art_cand_t;
+
+          static void cand_meter(art_cand_t *v, int *n, int max, const char *nombre, int puntos) {
+            int i = *n;
+            if (i == max) {
+              if (puntos <= v[max - 1].puntos)
+                return;
+              i = max - 1;
+            } else
+              ++*n;
+            for (; i > 0 && v[i - 1].puntos < puntos; i--)
+              v[i] = v[i - 1];
+            snprintf(v[i].nombre, sizeof v[i].nombre, "%s", nombre);
+            v[i].puntos = puntos;
+          }
+
+          /* Pasada 0: nombres parecidos o con alguna palabra. Pasada 1 (si no hubo
+             ninguno): trozos de cada palabra y parecido por letras. */
+          static int cand_buscar(const char *list, const char *rom, art_cand_t *v, int max) {
+            static fz_t r, c;
+            fz_norm(&r, rom);
+            int n = 0;
+            for (int pasada = 0; pasada < 2 && !n; pasada++)
+              for (const char *p = list; *p;) {
+                const char *e = strchr(p, '\n');
+                size_t len = e ? (size_t)(e - p) : strlen(p);
+                char name[200];
+                if (len && len < sizeof name) {
+                  memcpy(name, p, len);
+                  name[len] = 0;
+                  fz_norm(&c, name);
+                  int puntos = 0;
+                  if (!pasada) {
+                    puntos = fz_score(&r, &c) * 100;
+                    for (int i = 0; i < r.n; i++)
+                      if (strlen(r.tok[i]) > 1 && fz_has(&c, r.tok[i]))
+                        puntos += 200 + 100 * (int)strlen(r.tok[i]);
+                  } else {
+                    for (int i = 0; i < r.n; i++) {
+                      int l = (int)strlen(r.tok[i]);
+                      for (int k = l; k >= 3; k--) {
+                        char t[32];
+                        snprintf(t, sizeof t, "%.*s", k, r.tok[i]);
+                        if (strstr(c.key, t)) {
+                          puntos += k * 100;
+                          break;
+                        }
+                      }
+                    }
+                    int bg = fz_bigram(r.key, c.key);
+                    if (bg >= 25)
+                      puntos += bg;
+                  }
+                  if (puntos > 0) {
+                    int reg = strstr(name, "(USA") ? 3 : strstr(name, "(World") ? 2 : strstr(name, "(Europe") ? 1 : 0;
+                    cand_meter(v, &n, max, name, puntos * 4 + reg);
+                  }
+                }
+                p += len + (e != NULL);
+              }
+            return n;
+          }
+
+          /* -1: no hay lista para esta consola */
+          int art_candidatos(int c, const char *path, art_cand_t *v, int max) {
+            if (c < 0 || c >= CORES || c == ARCADE || c == ARCADE_TATE || !systems_art[c])
+              return -1;
+            core = c;
+            char rom[200];
+            if (c == GAMECUBE || c == WII)
+              disc_name(rom, sizeof rom, path);
+            else {
+              snprintf(rom, sizeof rom, "%s", strrchr(path, '/') + 1);
+              char *dot = strrchr(rom, '.');
+              if (dot)
+                *dot = 0;
+            }
+            char file[128];
+            snprintf(file, sizeof file, "sd:/menu240/names/%s.txt", systems_art[c]);
+            char *list = fz_read(file);
+            if (!list)
+              return -1;
+            int n = cand_buscar(list, rom, v, max);
+            free(list);
+            return n;
+          }
+
+          static int visit(const char *path, const char *title) {
+            if (art.stop)''')
+          sub(A, 'have = have > 0;\n',
+              'have = have > 0;\n  if (art_forzado_ruta) {\n    snprintf(found, sizeof found, "%s", art_forzado_nombre);\n    have = 1;\n  }\n')
+          sub(A, 'if (!(m.mask >> slot & 1) || !stat(file, &old))',
+              'if (!(m.mask >> slot & 1) || (!art_forzado_ruta && !stat(file, &old)))')
+          sub(A, 'if (art_solo_core >= 0 && systems_art[art_solo_core]) {',
+              'if (art_forzado_ruta) {\n    core = art_solo_core;\n    visit(art_forzado_ruta, NULL);\n  } else if (art_solo_core >= 0 && systems_art[art_solo_core]) {')
+
+          sub('source/art_ui.h', 'extern char art_actual[32];',
+              'extern char art_actual[32];\nextern const char *art_forzado_ruta;\nextern char art_forzado_nombre[200];')
+          sub('source/art_ui.h', 'art_solo_core >= 0 ? "SOLO ESTA CARPETA" : "TODOS LOS SISTEMAS"',
+              'art_forzado_ruta ? "SOLO ESTE JUEGO" : art_solo_core >= 0 ? "SOLO ESTA CARPETA" : "TODOS LOS SISTEMAS"')
+
+          sub(M, '#include "online_wii.h"\n', r'''#include "online_wii.h"
+          #if !defined(FORWARDER) && !defined(GECKO_BOOT)
+          typedef struct { char nombre[200]; int puntos; } art_cand_t;
+          int art_candidatos(int c, const char *path, art_cand_t *v, int max);
+
+          static void elegir_imagen(const entry_t *e)
+          {
+          	static art_cand_t v[30];
+          	static char ruta[ROM_PATH];
+          	snprintf(ruta, sizeof ruta, "%s", e->path);
+          	splash("BUSCANDO", e->name);
+          	int n = art_candidatos(library, ruta, v, 30);
+          	if (n <= 0) {
+          		snprintf(message, sizeof(message), n < 0 ? "SIN LISTA EN MENU240/NAMES" : "SIN CANDIDATOS");
+          		message_timer = 240;
+          		return;
+          	}
+          	int sel = 0, top = 0, prev = read_held(), rep = 0;
+          	bool elegido = false;
+          	while (!power_req && !reset_req) {
+          		rot90 = tate_mode();
+          		int w = rot90 ? TW : W, h = rot90 ? TH : H, filas = (h - 100) / 10, ancho = (w - 32) / 8;
+          		fill(0, 0, w, h, C_BG);
+          		text(16, 16, "ELEGIR IMAGEN", C_GOLD, -1);
+          		if (sel < top) top = sel;
+          		if (sel >= top + filas) top = sel - filas + 1;
+          		for (int i = top; i < n && i < top + filas; i++) {
+          			int y = 32 + (i - top) * 10;
+          			if (i == sel) fill(12, y - 1, w - 24, 10, C_SEL);
+          			text(16, y, v[i].nombre, i == sel ? C_SELTXT : C_TEXT, ancho);
+          		}
+          		/* nombre completo del elegido */
+          		int len = (int)strlen(v[sel].nombre);
+          		for (int i = 0; i < 3 && i * ancho < len; i++)
+          			text(16, h - 62 + i * 10, v[sel].nombre + i * ancho, C_GOLD, ancho);
+          		text(16, h - 24, "OK:BAJAR  ATRAS:VOLVER", C_DIM, -1);
+          		rot90 = false;
+          		flip();
+          		int k = read_held(), nuevo = k & ~prev;
+          		int dir = k & (K_UP | K_DOWN);
+          		if (dir && dir == (prev & (K_UP | K_DOWN))) {
+          			if (++rep > 15 && !(rep % 3)) nuevo |= dir;
+          		} else rep = 0;
+          		prev = k;
+          		if (nuevo & K_B) break;
+          		if (nuevo & K_A) { elegido = true; break; }
+          		if (nuevo & K_UP) sel = (sel + n - 1) % n;
+          		if (nuevo & K_DOWN) sel = (sel + 1) % n;
+          	}
+          	ab_swap_guard = true;
+          	wake_release = RELEASE_FRAMES;
+          	held_prev = read_held();
+          	if (!elegido) return;
+          	snprintf(art_forzado_nombre, sizeof art_forzado_nombre, "%s", v[sel].nombre);
+          	art_forzado_ruta = ruta;
+          	art_solo_core = library;
+          	art_dialog();
+          	art_solo_core = -1;
+          	art_forzado_ruta = NULL;
+          }
+          #endif
+          ''')
+
+          # El boton: + (Wiimote/Classic), Y (GameCube), Start (USB)
+          sub(M, 'if (b & WPAD_BUTTON_MINUS) k |= K_SELECT;', 'if (b & WPAD_BUTTON_MINUS) k |= K_SELECT;\n\t\t\tif (b & WPAD_BUTTON_PLUS) k |= K_START;')
+          sub(M, 'if (b & WPAD_CLASSIC_BUTTON_MINUS)  k |= K_SELECT;', 'if (b & WPAD_CLASSIC_BUTTON_MINUS)  k |= K_SELECT;\n\t\t\tif (b & WPAD_CLASSIC_BUTTON_PLUS)   k |= K_START;')
+          sub(M, 'if (p & PAD_TRIGGER_Z) k |= K_SELECT;', 'if (p & PAD_TRIGGER_Z) k |= K_SELECT;\n\t\t\tif (p & PAD_BUTTON_Y) k |= K_START;')
+          sub(M, 'if ((k & K_B) && tab == T_GAMES && library >= 0 && browse_dir[0]) {',
+              '\n#if !defined(FORWARDER) && !defined(GECKO_BOOT)\n\t\t\tif ((k & K_START) && on_game) {\n\t\t\t\telegir_imagen(&l->e[l->sel]);\n\t\t\t} else\n#endif\n\t\t\tif ((k & K_B) && tab == T_GAMES && library >= 0 && browse_dir[0]) {')
+          sub(M, 'text(x + w / 2 - 40, y + THUMB_H / 2 - 4, "SIN IMAGEN", C_SELTXT, -1);',
+              'text(x + w / 2 - 40, y + THUMB_H / 2 - 8, "SIN IMAGEN", C_SELTXT, -1);\n\ttext(x + w / 2 - 36, y + THUMB_H / 2 + 4, "+: BUSCAR", C_SELTXT, -1);')
           PY
           python3 ../hdd.py
       - name: Compilar y firmar
@@ -1719,8 +1909,8 @@ jobs:
               open('out/menu240/names/%s.txt' % name, 'w').write(''.join(n + '\n' for n in sorted(names)))
               print(name, len(names))
           PY
-          cd out && zip -qr ../Scanline-HDD-v13.zip .
+          cd out && zip -qr ../Scanline-HDD-v14.zip .
       - uses: actions/upload-artifact@v4
         with:
-          name: Scanline-HDD-v13
-          path: Scanline-HDD-v13.zip
+          name: Scanline-HDD-v14
+          path: Scanline-HDD-v14.zip
