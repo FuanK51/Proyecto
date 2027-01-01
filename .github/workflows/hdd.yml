@@ -1954,6 +1954,84 @@ jobs:
                 continue;
               }
           ''')
+          # ===== v16: Arcade y Neo Geo con subcarpetas =====
+          p = Path('source/launch.c'); t = p.read_text()
+          i = t.index('static int arcade_dropins(')
+          j = t.index('typedef struct { const char *name, *dir; } folder_t;', i)
+          p.write_text(t[:i] + r'''static char *arcade_titles;
+
+          /* Nombre bonito desde el .tsv (archivo<TAB>titulo); si no esta, el del zip. */
+          static void arcade_title(const char *name, char *out, size_t cap)
+          {
+          	size_t n = strlen(name);
+          	snprintf(out, cap, "%.*s", (int)(n - 4), name);
+          	for (const char *p = arcade_titles; p && *p;) {
+          		if (!strncasecmp(p, name, n) && p[n] == '\t') {
+          			snprintf(out, cap, "%.*s", (int)strcspn(p + n + 1, "\r\n"), p + n + 1);
+          			return;
+          		}
+          		p = strchr(p, '\n');
+          		if (p) p++;
+          	}
+          }
+
+          static int arcade_dir(char *path, int depth, rom_visitor visit)
+          {
+          	DIR *d = opendir(path);
+          	if (!d) return errno == ENOENT ? 0 : -1;
+          	size_t base = strlen(path);
+          	int status = 0;
+          	struct dirent *entry;
+          	while (!status && (entry = readdir(d))) {
+          		const char *name = entry->d_name;
+          		if (*name == '.' || !strncmp(name, "Named_", 6) || base + 2 + strlen(name) > ROM_PATH) continue;
+          		path[base] = '/';
+          		strcpy(path + base + 1, name);
+          		struct stat st;
+          		if (stat(path, &st)) continue;
+          		if (S_ISDIR(st.st_mode)) {
+          			if (depth < 4) status = arcade_dir(path, depth + 1, visit);
+          		} else if (st.st_size > 0 && arcade_zip(name)) {
+          			char title[192];
+          			arcade_title(name, title, sizeof(title));
+          			if (!visit(path, title)) status = -1;
+          		}
+          	}
+          	path[base] = 0;
+          	closedir(d);
+          	return status;
+          }
+
+          static int scan_arcade(enum core core, const char *filter, rom_visitor visit)
+          {
+          	FILE *f = fopen(core == ARCADE_TATE ? "sd:/menu240/arcade-tate-titles.tsv" :
+          	                "sd:/menu240/arcade-titles.tsv", "rb");
+          	if (f) {
+          		arcade_titles = calloc(1, 256 * 1024);
+          		if (arcade_titles) fread(arcade_titles, 1, 256 * 1024 - 1, f);
+          		fclose(f);
+          	}
+          	int status = 0;
+          	for (size_t i = 0; i < ARCADE_COUNT && !status; i++) {
+          		const char *folder = arcade[i].folder;
+          		const char *category = !strcmp(folder, "mame") ? "classic" : folder;
+          		if ((core == ARCADE_TATE && !arcade[i].tate) || (filter && strcmp(filter, category))) continue;
+          		char path[ROM_PATH];
+          		snprintf(path, sizeof(path), "%s/%s", systems[core].root, folder);
+          		status = arcade_dir(path, 0, visit);
+          	}
+          	free(arcade_titles);
+          	arcade_titles = NULL;
+          	return status;
+          }
+
+          ''' + t[j:])
+          sub('source/launch.c', 'if (!strcmp(dir, expected)) dol = ',
+              'size_t e = strlen(expected);\n\t\t\tif (!strncmp(dir, expected, e) && (!dir[e] || dir[e] == \'/\')) dol = ')
+          # Master System con el mismo emulador que Genesis (Genesis Plus GX)
+          sub('source/launch.c', '"sd:/roms/sms", "sd:/apps/retroarch-sms/genesis_plus_gx_libretro_wii.dol"',
+              '"sd:/roms/sms", GEN_DOL')
+          sub('source/launch.c', '(core == GENESIS || core == SEGACD);', '(core == GENESIS || core == SEGACD || core == SMS);')
           PY
           python3 ../hdd.py
       - name: Compilar y firmar
@@ -1992,8 +2070,8 @@ jobs:
               open('out/menu240/names/%s.txt' % name, 'w').write(''.join(n + '\n' for n in sorted(names)))
               print(name, len(names))
           PY
-          cd out && zip -qr ../Scanline-HDD-v15.zip .
+          cd out && zip -qr ../Scanline-HDD-v16.zip .
       - uses: actions/upload-artifact@v4
         with:
-          name: Scanline-HDD-v15
-          path: Scanline-HDD-v15.zip
+          name: Scanline-HDD-v16
+          path: Scanline-HDD-v16.zip
