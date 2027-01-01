@@ -7,7 +7,7 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - name: Descargar codigo
-        run: git clone --depth 1 --branch v2.3.11 https://github.com/joeltco/scanline.git src
+        run: git clone --depth 1 --branch v2.4.2 https://github.com/joeltco/scanline.git src
       - name: Cambiar SD por HDD
         working-directory: src
         run: |
@@ -69,40 +69,6 @@ jobs:
           sub('scripts/defaults.py', """if ' = "sd:/' in line:""", """if ' = "usb:/' in line:""")
           sub('scripts/defaults.py', "line.split('sd:/')[1]", "line.split('usb:/')[1]")
 
-          # DIAGNOSTICO: anota en scanlog.txt lo que ve al leer una carpeta
-          diag = r'''static int diag(const char *path, int status)
-          {
-          	FILE *f = fopen("sd:/scanlog.txt", "a");
-          	if (!f) return status;
-          	fprintf(f, "RUTA %s  resultado=%d\n", path, status);
-          	errno = 0;
-          	DIR *d = opendir(path);
-          	if (!d) fprintf(f, "  opendir fallo errno=%d\n", errno);
-          	else {
-          		struct dirent *de;
-          		int n = 0;
-          		errno = 0;
-          		while ((de = readdir(d))) {
-          			if (n++ < 8) {
-          				char full[ROM_PATH];
-          				struct stat st;
-          				snprintf(full, sizeof(full), "%s/%s", path, de->d_name);
-          				int rc = stat(full, &st);
-          				fprintf(f, "  %s  stat=%d tam=%ld\n", de->d_name, rc, rc ? 0L : (long)st.st_size);
-          				errno = 0;
-          			}
-          		}
-          		fprintf(f, "  entradas=%d errno=%d\n", n, errno);
-          		closedir(d);
-          	}
-          	fclose(f);
-          	return status;
-          }
-
-          int scan_roms('''
-          sub('source/launch.c', 'int scan_roms(', diag)
-          sub('source/launch.c', 'return walk(core, path, 0, visit);', 'return diag(path, walk(core, path, 0, visit));')
-
           # ARREGLO: el driver de mandos USB abria y cerraba el disco duro
           sub('source/usbpad.c', 'void usbpad_init(void)\n{\n', 'void usbpad_init(void)\n{\n\treturn;\n')
           sub('source/usbpad.c', 'static void scan(void)\n{\n', 'static void scan(void)\n{\n\treturn;\n')
@@ -119,6 +85,181 @@ jobs:
           # Soltar el USB antes de abrir el emulador
           sub('source/main.c', 'if (sd_ok) { fatUnmount("sd:"); sd_ok = false; }',
               'if (sd_ok) { fatUnmount("sd:"); sd_ok = false; __io_usbstorage.shutdown(); USB_Deinitialize(); }')
+
+          # CARPETAS + CACHE + imagenes por carpeta
+          sub('source/launch.h', 'int scan_roms(enum core core, int folder, rom_visitor visit);',
+              'int scan_roms(enum core core, int folder, rom_visitor visit);\nextern char browse_dir[ROM_PATH];\nextern int browse_on;\nint browsable(int core);\nvoid browse_state(int core, int restoring);')
+          sub('source/launch.c', 'static int present(const char *path);\n\nstatic int walk',
+              r'''static int present(const char *path);
+
+          char browse_dir[ROM_PATH];
+          int browse_on;
+          int browsable(int core)
+          {
+          	return core >= 0 && core < CORES && core != ARCADE && core != ARCADE_TATE &&
+          	       core != PCFPS && core != HOMEBREW && core != WIIWARE;
+          }
+
+          static void cache_dirs(void)
+          {
+          	mkdir("sd:/menu240", 0777);
+          	mkdir("sd:/menu240/cache", 0777);
+          }
+
+          void browse_state(int core, int restoring)
+          {
+          	char line[ROM_PATH + 16];
+          	if (!browsable(core)) return;
+          	FILE *f = restoring ? fopen("sd:/menu240/cache/last.txt", "r") : NULL;
+          	if (f) {
+          		if (fgets(line, sizeof(line), f)) {
+          			line[strcspn(line, "\r\n")] = 0;
+          			char *sp = strchr(line, ' ');
+          			if (sp && atoi(line) == core) snprintf(browse_dir, sizeof(browse_dir), "%s", sp + 1);
+          		}
+          		fclose(f);
+          	}
+          	cache_dirs();
+          	f = fopen("sd:/menu240/cache/last.txt", "w");
+          	if (f) { fprintf(f, "%d %s\n", core, browse_dir); fclose(f); }
+          }
+
+          static int walk''')
+          sub('source/launch.c', 'present(path) &&\n#endif', '(browse_on || present(path)) &&\n#endif')
+          sub('source/launch.c', '#include <ctype.h>', '#include <ctype.h>\n#include <stdlib.h>')
+          sub('source/launch.c', 'if (core == GENESIS && !strcasecmp(name, "Sega CD")) continue;',
+              'if (core == GENESIS && !strcasecmp(name, "Sega CD")) continue;\n\t\t\tif (browse_on && browsable(core)) { if (!visit(path, "/")) break; continue; }')
+          sub('source/launch.c', 'int scan_roms(enum core core, int folder, rom_visitor visit)\n{',
+              r'''static rom_visitor rec_visit;
+          static FILE *rec;
+          static int rec_count;
+          static int rec_cb(const char *path, const char *title)
+          {
+          	rec_count++;
+          	if (rec) fprintf(rec, "%c %s\n", title ? 'D' : 'F', path);
+          	return rec_visit(path, title);
+          }
+
+          /* Lista de una carpeta: desde el cache si existe, si no se lee y se guarda. */
+          static int browse_scan(enum core core, char *path, rom_visitor visit)
+          {
+          	char file[96], tmp[104], line[ROM_PATH + 8];
+          	uint32_t h = 2166136261u;
+          	for (const char *p = path; *p; p++) h = (h ^ (unsigned char)*p) * 16777619u;
+          	snprintf(file, sizeof(file), "sd:/menu240/cache/%d-%08x.txt", (int)core, (unsigned)h);
+          	FILE *f = fopen(file, "r");
+          	if (f) {
+          		while (fgets(line, sizeof(line), f)) {
+          			line[strcspn(line, "\r\n")] = 0;
+          			if (strlen(line) < 3) continue;
+          			if (!visit(line + 2, line[0] == 'D' ? "/" : NULL)) break;
+          		}
+          		fclose(f);
+          		return 0;
+          	}
+          	cache_dirs();
+          	snprintf(tmp, sizeof(tmp), "%s.tmp", file);
+          	rec = fopen(tmp, "w");
+          	rec_visit = visit;
+          	rec_count = 0;
+          	int status = walk(core, path, 0, rec_cb);
+          	if (rec) {
+          		int ok = !ferror(rec);
+          		if (fclose(rec) || !ok || status || !rec_count) remove(tmp);
+          		else rename(tmp, file);
+          		rec = NULL;
+          	}
+          	return status;
+          }
+
+          int scan_roms(enum core core, int folder, rom_visitor visit)
+          {''')
+          sub('source/launch.c', 'return walk(core, path, 0, visit);',
+              'if (browse_on && browsable(core)) {\n\t\tsnprintf(path, sizeof(path), "%s%s", systems[core].root, browse_dir);\n\t\treturn browse_scan(core, path, visit);\n\t}\n\treturn walk(core, path, 0, visit);')
+
+          sub('source/main.c', 'strcpy(e->path, path);\n\tconst char *name = strrchr(path, \'/\') + 1;',
+              'strcpy(e->path, path);\n\tconst char *name = strrchr(path, \'/\') + 1;\n\tif (title && !strcmp(title, "/")) {\n\t\te->action = A_FOLDER;\n\t\tsnprintf(e->name, sizeof(e->name), "[%s]", name);\n\t\tstrcpy(e->tag, ">");\n\t\te->tag_color = C_GOLD;\n\t\treturn 1;\n\t}')
+          sub('source/main.c', 'const entry_t *x = a, *y = b;\n',
+              'const entry_t *x = a, *y = b;\n\tif ((x->action == A_FOLDER) != (y->action == A_FOLDER)) return x->action == A_FOLDER ? -1 : 1;\n')
+          sub('source/main.c', 'l->n = l->sel = l->top = 0;\n\tif (core < 0) {',
+              'l->n = l->sel = l->top = 0;\n\tif (core != previous) browse_dir[0] = 0;\n\tbrowse_state(core, restoring);\n\tif (core < 0) {')
+          sub('source/main.c', 'for (int i=1; folder_name(core, i); ++i) {', 'for (int i=1; !browsable(core) && folder_name(core, i); ++i) {')
+          sub('source/main.c', 'if (scan_roms(core, folder, add_rom)) incomplete = 1;',
+              'browse_on = 1;\n\t\tif (scan_roms(core, folder, add_rom)) incomplete = 1;\n\t\tbrowse_on = 0;')
+          sub('source/main.c', 'if (e->action == A_FOLDER) { games(library, e->tid, false); return; }',
+              'if (e->action == A_FOLDER && browsable(library)) {\n\t\tsnprintf(browse_dir, sizeof(browse_dir), "%s", e->path + strlen(systems[library].root));\n\t\tgames(library, 0, false);\n\t\treturn;\n\t}\n\tif (e->action == A_FOLDER) { games(library, e->tid, false); return; }')
+          sub('source/main.c', 'if ((k & K_B) && tab == T_GAMES && library >= 0) games(',
+              'if ((k & K_B) && tab == T_GAMES && library >= 0 && browse_dir[0]) {\n\t\t\t\t*strrchr(browse_dir, \'/\') = 0;\n\t\t\t\tgames(library, 0, false);\n\t\t\t}\n\t\t\telse if ((k & K_B) && tab == T_GAMES && library >= 0) games(')
+
+          sub('source/thumbs.c', 'void thumbs_update(int core, const char *title, bool moving)\n{',
+              r'''/* thumbs.pak junto a las ROMs; la clave es el nombre del archivo sin extension. */
+          static void folder_art(const char *path)
+          {
+          	const char *slash = path ? strrchr(path, '/') : NULL;
+          	if (!slash) return;
+          	char file[ROM_PATH + 16], stem[256];
+          	snprintf(file, sizeof(file), "%.*s/thumbs.pak", (int)(slash - path), path);
+          	FILE *f = fopen(file, "rb");
+          	if (!f) return;
+          	uint32_t hdr[4];
+          	if (fread(hdr, sizeof(hdr), 1, f) == 1 && !memcmp(hdr, "M24T", 4)) {
+          		snprintf(stem, sizeof(stem), "%s", slash + 1);
+          		char *dot = strrchr(stem, '.');
+          		if (dot) *dot = 0;
+          		uint64_t h = game_hash(stem);
+          		int lo = 0, hi = (int)be32(hdr[3]);
+          		while (lo < hi) {
+          			int mid = (lo + hi) / 2;
+          			unsigned char r[16];
+          			if (fseek(f, 16 + (long)mid * 16, SEEK_SET) || fread(r, 16, 1, f) != 1) break;
+          			uint64_t key = 0;
+          			for (int i = 0; i < 8; i++) key = key << 8 | r[i];
+          			if (key < h) lo = mid + 1;
+          			else if (key > h) hi = mid;
+          			else {
+          				for (int j = 0; j < 2; j++) {
+          					const unsigned char *o = r + 8 + j * 4;
+          					long off = (long)o[0] << 24 | o[1] << 16 | o[2] << 8 | o[3];
+          					if (!off || fseek(f, off, SEEK_SET) || fread(&pair[j], sizeof(image_t), 1, f) != 1) continue;
+          					for (int i = 0; i < 256; i++) pair[j].palette[i] = be32(pair[j].palette[i]);
+          					present[j] = true;
+          				}
+          				break;
+          			}
+          		}
+          	}
+          	fclose(f);
+          }
+
+          void thumbs_update(int core, const char *title, bool moving)
+          {''')
+          sub('source/thumbs.c', 'load_pair();\n#if', 'load_pair();\n\t\tif (!present[0] && !present[1]) folder_art(path);\n#if')
+
+          # 2.4.2: no ocultar hacks
+          sub('source/launch.c', 'if (rom_is_hack_filename(name)) continue;', '')
+
+          # Opcion ACTUALIZAR dentro de cada carpeta
+          sub('source/launch.h', 'void browse_state(int core, int restoring);',
+              'void browse_state(int core, int restoring);\nvoid browse_forget(int core);')
+          sub('source/launch.c', 'static int walk(enum core core, char *path, int depth, rom_visitor visit)\n{',
+              r'''static int walk(enum core core, char *path, int depth, rom_visitor visit);
+
+          void browse_forget(int core)
+          {
+          	char path[ROM_PATH], file[96];
+          	snprintf(path, sizeof(path), "%s%s", systems[core].root, browse_dir);
+          	uint32_t h = 2166136261u;
+          	for (const char *p = path; *p; p++) h = (h ^ (unsigned char)*p) * 16777619u;
+          	snprintf(file, sizeof(file), "sd:/menu240/cache/%d-%08x.txt", core, (unsigned)h);
+          	remove(file);
+          }
+
+          static int walk(enum core core, char *path, int depth, rom_visitor visit)
+          {''')
+          sub('source/main.c', 'browse_on = 0;',
+              'browse_on = 0;\n\t\tif (browsable(core)) {\n\t\t\tentry_t *r = add_entry(l);\n\t\t\tif (r) {\n\t\t\t\tr->action = A_FOLDER;\n\t\t\t\tstrcpy(r->path, "?");\n\t\t\t\tstrcpy(r->name, "[ ACTUALIZAR ]");\n\t\t\t\tstrcpy(r->tag, ">");\n\t\t\t\tr->tag_color = C_GOLD;\n\t\t\t}\n\t\t}')
+          sub('source/main.c', 'if (e->action == A_FOLDER && browsable(library)) {',
+              'if (e->action == A_FOLDER && browsable(library) && e->path[0] == \'?\') {\n\t\tbrowse_forget(library);\n\t\tgames(library, 0, false);\n\t\treturn;\n\t}\n\tif (e->action == A_FOLDER && browsable(library)) {')
           PY
           python3 ../hdd.py
       - name: Compilar y firmar
@@ -133,14 +274,14 @@ jobs:
           python3 scripts/sign.py ../key.pem
       - name: Armar ZIP
         run: |
-          curl -fL -o sd.zip https://github.com/joeltco/scanline/releases/download/v2.3.11/Scanline-2.3.11-SD.zip
+          curl -fL -o sd.zip https://github.com/joeltco/scanline/releases/download/v2.4.2/Scanline-2.4.2-SD.zip
           unzip -q sd.zip -d out
           cp src/boot.dol out/apps/menu240/boot.dol
           cp src/dist/scanline.dol out/apps/menu240/factory.dol
           cp src/dist/scanline.sig out/apps/menu240/factory.sig
           sed -i 's#"sd:/#"usb:/#g' out/apps/retroarch-*/retroarch.cfg
-          cd out && zip -qr ../Scanline-HDD-v3.zip .
+          cd out && zip -qr ../Scanline-HDD-v5.zip .
       - uses: actions/upload-artifact@v4
         with:
-          name: Scanline-HDD-v3
-          path: Scanline-HDD-v3.zip
+          name: Scanline-HDD-v5
+          path: Scanline-HDD-v5.zip
