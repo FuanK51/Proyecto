@@ -68,6 +68,40 @@ jobs:
               cfg.write_text(cfg.read_text().replace('"sd:/', '"usb:/'))
           sub('scripts/defaults.py', """if ' = "sd:/' in line:""", """if ' = "usb:/' in line:""")
           sub('scripts/defaults.py', "line.split('sd:/')[1]", "line.split('usb:/')[1]")
+
+          # DIAGNOSTICO: anota en scanlog.txt lo que ve al leer una carpeta
+          diag = r'''static int diag(const char *path, int status)
+          {
+          	FILE *f = fopen("sd:/scanlog.txt", "a");
+          	if (!f) return status;
+          	fprintf(f, "RUTA %s  resultado=%d\n", path, status);
+          	errno = 0;
+          	DIR *d = opendir(path);
+          	if (!d) fprintf(f, "  opendir fallo errno=%d\n", errno);
+          	else {
+          		struct dirent *de;
+          		int n = 0;
+          		errno = 0;
+          		while ((de = readdir(d))) {
+          			if (n++ < 8) {
+          				char full[ROM_PATH];
+          				struct stat st;
+          				snprintf(full, sizeof(full), "%s/%s", path, de->d_name);
+          				int rc = stat(full, &st);
+          				fprintf(f, "  %s  stat=%d tam=%ld\n", de->d_name, rc, rc ? 0L : (long)st.st_size);
+          				errno = 0;
+          			}
+          		}
+          		fprintf(f, "  entradas=%d errno=%d\n", n, errno);
+          		closedir(d);
+          	}
+          	fclose(f);
+          	return status;
+          }
+
+          int scan_roms('''
+          sub('source/launch.c', 'int scan_roms(', diag)
+          sub('source/launch.c', 'return walk(core, path, 0, visit);', 'return diag(path, walk(core, path, 0, visit));')
           PY
           python3 ../hdd.py
       - name: Compilar y firmar
@@ -88,8 +122,8 @@ jobs:
           cp src/dist/scanline.dol out/apps/menu240/factory.dol
           cp src/dist/scanline.sig out/apps/menu240/factory.sig
           sed -i 's#"sd:/#"usb:/#g' out/apps/retroarch-*/retroarch.cfg
-          cd out && zip -qr ../Scanline-HDD.zip .
+          cd out && zip -qr ../Scanline-HDD-diag.zip .
       - uses: actions/upload-artifact@v4
         with:
-          name: Scanline-HDD
-          path: Scanline-HDD.zip
+          name: Scanline-HDD-diag
+          path: Scanline-HDD-diag.zip
