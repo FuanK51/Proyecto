@@ -1871,6 +1871,89 @@ jobs:
               '\n#if !defined(FORWARDER) && !defined(GECKO_BOOT)\n\t\t\tif ((k & K_START) && on_game) {\n\t\t\t\telegir_imagen(&l->e[l->sel]);\n\t\t\t} else\n#endif\n\t\t\tif ((k & K_B) && tab == T_GAMES && library >= 0 && browse_dir[0]) {')
           sub(M, 'text(x + w / 2 - 40, y + THUMB_H / 2 - 4, "SIN IMAGEN", C_SELTXT, -1);',
               'text(x + w / 2 - 40, y + THUMB_H / 2 - 8, "SIN IMAGEN", C_SELTXT, -1);\n\ttext(x + w / 2 - 36, y + THUMB_H / 2 + 4, "+: BUSCAR", C_SELTXT, -1);')
+          # ===== v15: GameCube directo usando los ajustes de Nintendont =====
+          p = Path('source/main.c'); s = p.read_text()
+          i = s.index('\tmemset(&n, 0, sizeof(n));\n\tn.magic = 0x01070CF6;')
+          j = s.index('\tmemcpy(&n.game_id, id, 4);', i)
+          p.write_text(s[:i] + r'''	memset(&n, 0, sizeof(n));
+          	/* Nintendont solo arranca directo si la version coincide: usar su nincfg.bin */
+          	size_t got = 0;
+          	FILE *prev = fopen("sd:/nincfg.bin", "rb");
+          	if (prev) { got = fread(&n, 1, sizeof(n), prev); fclose(prev); }
+          	if (got < 20 || n.magic != 0x01070CF6 || n.version < 2) {
+          		memset(&n, 0, sizeof(n));
+          		n.magic = 0x01070CF6;
+          		n.version = 0x0000000A;
+          		n.config = 1 << 3; /* memcard */
+          		n.language = 0xFFFFFFFFu;
+          		n.memcard_blocks = 2;
+          	}
+          	n.config |= (1 << 7) | (1 << 10); /* autoboot, USB */
+          	if (!n.max_pads || n.max_pads > 4) n.max_pads = 4;
+          	memset(n.game_path, 0, sizeof(n.game_path));
+          	memset(n.cheat_path, 0, sizeof(n.cheat_path));
+          ''' + s[j:])
+
+          # ===== v15: probar hasta 3 nombres parecidos al bajar imagenes =====
+          A = 'source/art.c'
+          sub(A, 'static int visit(const char *path, const char *title) {\n  if (art.stop)',
+              r'''/* 1 = descargada y leida, 0 = no existe, -1 = parar (red o cancelado) */
+          static int art_probar(const char *name, int slot) {
+            char url[1024];
+            char *p = encode(url, systems_art[core]);
+            p += sprintf(p, "/Named_%s/", slot ? "Snaps" : "Titles");
+            strcpy(encode(p, name), ".png");
+            if (art.requests)
+              for (int j = 0; j < 2 && !art.stop; j++)
+                usleep(50000);
+            if (art.stop)
+              return -1;
+            art.requests++;
+            int n = art_fetch(url, png_data, sizeof png_data);
+            if (art.stop)
+              return -1;
+            if (!n) {
+              art.result = "REVISA RED Y HORA";
+              return -1;
+            }
+            return n > 0 && decode(n) ? n : 0;
+          }
+
+          static int visit(const char *path, const char *title) {
+            if (art.stop)''')
+          sub(A, '  if (disc || have)\n    m.mask = 3;\n',
+              '  static art_cand_t alt[3];\n  int nalt = -1, elegido = -1;\n'
+              '  if (!art_forzado_ruta && !disc && !have && !m.mask) {\n'
+              '    nalt = art_candidatos(core, path, alt, 3);\n'
+              '    if (nalt > 0)\n      m.mask = 3;\n  }\n'
+              '  int sin_nombre = nalt > 0;\n'
+              '  if (disc || have)\n    m.mask = 3;\n')
+          sub(A, 'for (int r = first; r <= last && n < 0; r++) {', 'for (int r = first; !sin_nombre && r <= last && n < 0; r++) {')
+          sub(A, '    if (n < 0 || !decode(n)) {\n      art.missed++;\n      continue;\n    }\n',
+              r'''    int bien = n > 0 && decode(n);
+              if (!bien && !art_forzado_ruta) {
+                if (nalt < 0)
+                  nalt = art_candidatos(core, path, alt, 3);
+                /* primero el que ya sirvio para la otra imagen */
+                for (int k = -1; k < nalt && !bien; k++) {
+                  int c = k < 0 ? elegido : k;
+                  if (c < 0 || (k >= 0 && k == elegido))
+                    continue;
+                  int r = art_probar(alt[c].nombre, slot);
+                  if (r < 0)
+                    return 0;
+                  if (r) {
+                    n = r;
+                    bien = 1;
+                    elegido = c;
+                  }
+                }
+              }
+              if (!bien) {
+                art.missed++;
+                continue;
+              }
+          ''')
           PY
           python3 ../hdd.py
       - name: Compilar y firmar
@@ -1909,8 +1992,8 @@ jobs:
               open('out/menu240/names/%s.txt' % name, 'w').write(''.join(n + '\n' for n in sorted(names)))
               print(name, len(names))
           PY
-          cd out && zip -qr ../Scanline-HDD-v14.zip .
+          cd out && zip -qr ../Scanline-HDD-v15.zip .
       - uses: actions/upload-artifact@v4
         with:
-          name: Scanline-HDD-v14
-          path: Scanline-HDD-v14.zip
+          name: Scanline-HDD-v15
+          path: Scanline-HDD-v15.zip
