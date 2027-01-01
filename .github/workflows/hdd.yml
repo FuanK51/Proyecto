@@ -596,6 +596,54 @@ jobs:
           sub('source/art_ui.h', '      snprintf(line, sizeof line, "%d REVISADOS', '''      if (running) narrow_center_in(x, 200, y + 34, art_actual, C_GOLD);
                 snprintf(line, sizeof line, "%d REVISADOS''')
           sub('source/art_ui.h', 'static void art_dialog(void) {', 'extern char art_actual[32];\nextern int art_solo_core;\nstatic void art_dialog(void) {')
+          
+          # ===== v9: botones abajo y apagar al terminar =====
+          sub(M, 'game_rail = (rail_t){0};\n\tfor (int i = 0; i < l->n; i++)', '''/* Online, actualizar y bajar imagenes van al final */
+          	for (int k = 0, i = 0, n = l->n; k < n; k++) {
+          		entry_t *e = &l->e[i];
+          		if (e->action != A_ONLINE && e->action != A_ART_AQUI &&
+          		    !(e->action == A_FOLDER && e->path[0] == '?')) { i++; continue; }
+          		static entry_t tmp;
+          		tmp = *e;
+          		memmove(e, e + 1, (n - 1 - i) * sizeof *e);
+          		l->e[n - 1] = tmp;
+          		if (i < l->sel) l->sel--;
+          	}
+          	game_rail = (rail_t){0};
+          	for (int i = 0; i < l->n; i++)''')
+          U = 'source/art_ui.h'
+          sub(U, 'int released = 0, running = 0;\n', 'int released = 0, running = 0;\n  int apagar = 0, cuenta = 0, antes = 0;\n')
+          sub(U, '      wiilink_after_sd_io();\n    }\n    if (power_req || reset_req) {', '''      wiilink_after_sd_io();
+                if (apagar && !art.stop)
+                  cuenta = 600; /* unos 10 segundos para cancelar */
+              }
+              if (cuenta && !--cuenta)
+                power_req = 1;
+              if (power_req || reset_req) {''')
+          sub(U, '    fill(x + 12, y + 105, 176, 1, C_LINE);', '''    if (cuenta) {
+                snprintf(line, sizeof line, "%s NO APAGAR", back);
+                char aviso[32];
+                snprintf(aviso, sizeof aviso, "APAGANDO EN %d", cuenta / 60 + 1);
+                narrow_center_in(x, 200, y + 95, aviso, C_ORANGE);
+              } else if (running || !art.result) {
+                narrow_center_in(x, 200, y + 95, apagar ? "ARRIBA: APAGAR AL FINAL SI" : "ARRIBA: APAGAR AL FINAL NO",
+                                 apagar ? C_GREEN : C_DIM);
+              }
+              fill(x + 12, y + 105, 176, 1, C_LINE);''')
+          sub(U, 'int keys = read_held() & (K_A | K_B);\n', '''int todo = read_held();
+              int arriba = todo & K_UP;
+              if (arriba && !antes && (running || !art.result))
+                apagar = !apagar;
+              antes = arriba;
+              int keys = todo & (K_A | K_B);
+              if (cuenta) {
+                if (keys == K_B) {
+                  cuenta = apagar = 0;
+                  released = 0;
+                }
+                continue;
+              }
+          ''')
           PY
           python3 ../hdd.py
       - name: Compilar y firmar
@@ -616,8 +664,8 @@ jobs:
           cp src/dist/scanline.dol out/apps/menu240/factory.dol
           cp src/dist/scanline.sig out/apps/menu240/factory.sig
           sed -i 's#"sd:/#"usb:/#g' out/apps/retroarch-*/retroarch.cfg
-          cd out && zip -qr ../Scanline-HDD-v8.zip .
+          cd out && zip -qr ../Scanline-HDD-v9.zip .
       - uses: actions/upload-artifact@v4
         with:
-          name: Scanline-HDD-v8
-          path: Scanline-HDD-v8.zip
+          name: Scanline-HDD-v9
+          path: Scanline-HDD-v9.zip
