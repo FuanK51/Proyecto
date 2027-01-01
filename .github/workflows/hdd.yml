@@ -257,6 +257,296 @@ jobs:
               'browse_on = 0;\n\t\tif (browsable(core)) {\n\t\t\tentry_t *r = add_entry(l);\n\t\t\tif (r) {\n\t\t\t\tr->action = A_FOLDER;\n\t\t\t\tstrcpy(r->path, "?");\n\t\t\t\tstrcpy(r->name, "[ ACTUALIZAR ]");\n\t\t\t\tstrcpy(r->tag, ">");\n\t\t\t\tr->tag_color = C_GOLD;\n\t\t\t}\n\t\t}')
           sub('source/main.c', 'if (e->action == A_FOLDER && browsable(library)) {',
               'if (e->action == A_FOLDER && browsable(library) && e->path[0] == \'?\') {\n\t\tbrowse_forget(library);\n\t\tgames(library, 0, false);\n\t\treturn;\n\t}\n\tif (e->action == A_FOLDER && browsable(library)) {')
+          import re
+          
+          # ===== v7: opciones, imagenes y español =====
+          M = 'source/main.c'
+          sub(M, 'A_UPDATE, A_ENGINES };', 'A_UPDATE, A_ENGINES, A_OPCIONES };')
+          sub(M, 'static void games(int core, int folder, bool restoring)\n{', r'''static unsigned ocultas;
+          static bool preguntar = true;
+          static void opciones_cargar(void)
+          {
+          	static bool listo;
+          	if (listo) return;
+          	listo = true;
+          	FILE *f = fopen("sd:/menu240/opciones.cfg", "r");
+          	if (!f) return;
+          	int p = 1;
+          	unsigned o = 0;
+          	if (fscanf(f, "%d %u", &p, &o) == 2) { preguntar = p != 0; ocultas = o; }
+          	fclose(f);
+          }
+          static void opciones_guardar(void)
+          {
+          	FILE *f = fopen("sd:/menu240/opciones.cfg", "w");
+          	if (f) { fprintf(f, "%d %u\n", preguntar, ocultas); fclose(f); }
+          }
+          
+          static void games(int core, int folder, bool restoring)
+          {
+          	opciones_cargar();''')
+          sub(M, 'int id = game_order[i];\n', 'int id = game_order[i];\n\t\t\tif (ocultas >> id & 1) continue;\n')
+          sub(M, 'else strcpy(e->detail, systems[id].root);', 'else snprintf(e->detail, sizeof(e->detail), "usb:%s", systems[id].root + 3);')
+          sub(M, 'static void do_action(entry_t *e)\n{', r'''static void menu_opciones(void)
+          {
+          	int sel = 0, top = 0, prev = read_held();
+          	const int total = ROOT_LIBRARIES + 1;
+          	while (!power_req && !reset_req) {
+          		rot90 = tate_mode();
+          		int w = rot90 ? TW : W, h = rot90 ? TH : H, filas = (h - 70) / 10;
+          		fill(0, 0, w, h, C_BG);
+          		text(16, 16, "OPCIONES", C_GOLD, -1);
+          		if (sel < top) top = sel;
+          		if (sel >= top + filas) top = sel - filas + 1;
+          		for (int i = top; i < total && i < top + filas; i++) {
+          			int y = 34 + (i - top) * 10;
+          			const char *nombre = i ? systems[game_order[i - 1]].name : "ELEGIR ONLINE/NORMAL";
+          			bool on = i ? !(ocultas >> game_order[i - 1] & 1) : preguntar;
+          			if (i == sel) fill(12, y - 1, w - 24, 10, C_SEL);
+          			text(16, y, nombre, i == sel ? C_SELTXT : C_TEXT, 22);
+          			text(w - 40, y, on ? "SI" : "NO", on ? C_GREEN : C_DIM, -1);
+          		}
+          		text(16, h - 24, "OK:CAMBIAR  ATRAS:VOLVER", C_DIM, -1);
+          		rot90 = false;
+          		flip();
+          		int k = read_held(), nuevo = k & ~prev;
+          		prev = k;
+          		if (nuevo & K_B) break;
+          		if (nuevo & K_UP) sel = (sel + total - 1) % total;
+          		if (nuevo & K_DOWN) sel = (sel + 1) % total;
+          		if (nuevo & K_A) {
+          			if (sel) ocultas ^= 1u << game_order[sel - 1];
+          			else preguntar = !preguntar;
+          		}
+          	}
+          	opciones_guardar();
+          #if !defined(FORWARDER) && !defined(GECKO_BOOT)
+          	ab_swap_guard = true;
+          #endif
+          	wake_release = RELEASE_FRAMES;
+          	held_prev = read_held();
+          	if (library < 0) games(-1, 0, false);
+          }
+          
+          static void do_action(entry_t *e)
+          {
+          	if (e->action == A_OPCIONES) { menu_opciones(); return; }''')
+          sub(M, '{ "CHANGE PIN", ', '{ "CONSOLAS Y OPCIONES", "ACTIVAR O DESACTIVAR", A_OPCIONES },\n\t\t{ "CHANGE PIN", ')
+          sub(M, 'int pitch = 9;', 'int pitch = 8;')
+          p = Path(M); s = p.read_text()
+          i = s.index('static void draw_system_deck'); j = s.index('Card 2', i)
+          a, n = re.subn(r'y \+= pitch;|y \+= 9;(?=\n\t\t}\n\t})', 'y += pitch;', s[i:j]); p.write_text(s[:i] + a + s[j:])
+          sub('source/online_wii.h', 'enum core core = (enum core)library;\n\tif (!game_popup_core', 'enum core core = (enum core)library;\n\tif (!preguntar) return false;\n\tif (!game_popup_core')
+          
+          # Rellenar el recuadro
+          sub('source/art.c', 'int dw = THUMB_W, dh = THUMB_H;\n  if (w * dh > h * dw)\n    dh = (h * dw + w / 2) / w;\n  else\n    dw = (w * dh + h / 2) / h;', 'const int dw = THUMB_W, dh = THUMB_H;')
+          sub('source/art.c', 's = sums[(x * w / dw) * dw / w];', 's = sums[(x * w / dw) * dw / w];\n        if (!s[3]) continue;')
+          # Decodificar mas rapido: tabla de colores ya vistos
+          sub('source/art.c', 'int used = 1;\n', 'int used = 1;\n  static unsigned short lut[4096];\n  memset(lut, 0, sizeof lut);\n')
+          p = Path('source/art.c'); s = p.read_text()
+          i = s.index('int r = s[0] / s[3]'); j = s.index('dst[x] = best;', i)
+          p.write_text(s[:i] + '''int r = s[0] / s[3], g = s[1] / s[3], b = s[2] / s[3];
+                  unsigned bin = (r >> 4) << 8 | (g >> 4) << 4 | (b >> 4);
+                  int best = lut[bin];
+                  if (!best) {
+                    if (used < 256) {
+                      best = used++;
+                      rgb[best][0] = r; rgb[best][1] = g; rgb[best][2] = b;
+                      image.palette[best] = color(r, g, b);
+                    } else {
+                      int dist = 200000;
+                      for (int j = 1; j < used; j++) {
+                        int dr = r - rgb[j][0], dg = g - rgb[j][1], db = b - rgb[j][2];
+                        int d = dr * dr + dg * dg + db * db;
+                        if (d < dist) { best = j; dist = d; }
+                      }
+                    }
+                    lut[bin] = best;
+                  }
+                  ''' + s[j:])
+          sub('source/thumbs.c', 'SETTLE=6', 'SETTLE=2')
+          # Estirar tambien lo guardado en .pak/cache e imagen por defecto
+          sub('source/thumbs.c', 'void thumbs_update(int core, const char *title, bool moving)\n{', r'''static void rellenar(image_t *img)
+          {
+          	static uint8_t tmp[THUMB_W * THUMB_H];
+          	int x0 = THUMB_W, y0 = THUMB_H, x1 = -1, y1 = -1;
+          	for (int y = 0; y < THUMB_H; y++)
+          		for (int x = 0; x < THUMB_W; x++)
+          			if (img->pixels[y * THUMB_W + x]) {
+          				if (x < x0) x0 = x;
+          				if (x > x1) x1 = x;
+          				if (y < y0) y0 = y;
+          				if (y > y1) y1 = y;
+          			}
+          	if (x1 < 0 || (!x0 && !y0 && x1 == THUMB_W - 1 && y1 == THUMB_H - 1)) return;
+          	memcpy(tmp, img->pixels, sizeof tmp);
+          	for (int y = 0; y < THUMB_H; y++)
+          		for (int x = 0; x < THUMB_W; x++)
+          			img->pixels[y * THUMB_W + x] = tmp[(y0 + y * (y1 - y0 + 1) / THUMB_H) * THUMB_W + x0 + x * (x1 - x0 + 1) / THUMB_W];
+          }
+          
+          void thumbs_update(int core, const char *title, bool moving)
+          {''')
+          sub('source/thumbs.c', '        pending = -1;', r'''#if !defined(FORWARDER) && !defined(GECKO_BOOT)
+          		for (int i = 0; i < 2; i++)
+          			if (!present[i])
+          				present[i] = art_load_png(i ? "sd:/menu240/default_snap.png" : "sd:/menu240/default_title.png", &pair[i]);
+          #endif
+          		for (int i = 0; i < 2; i++)
+          			if (present[i]) rellenar(&pair[i]);
+                  pending = -1;''')
+          # Sin archivo por defecto: fondo de color, nunca negro
+          sub(M, 'static void preview(int slot, int y)\n{', '''static void sin_imagen(int x, int y, int w)
+          {
+          	for (int r = 0; r < THUMB_H; r += 6)
+          		fill(x, y + r, w, 6, r / 6 & 1 ? C_SEL : C_LINE);
+          	text(x + w / 2 - 40, y + THUMB_H / 2 - 4, "SIN IMAGEN", C_SELTXT, -1);
+          }
+          
+          static void preview(int slot, int y)
+          {''')
+          sub(M, 'const char *empty = slot ? "NO SNAP" : "NO TITLE";\n\t\t\ttext(mid-(int)strlen(empty)*4, y+35, empty, C_LINE, -1);', 'sin_imagen(PANEL_X, y, THUMB_W);')
+          sub(M, 'const char *empty = slot ? "NO SNAP" : "NO TITLE";\n\t\t\ttext(mid - (int)strlen(empty) * 4, v0 + 35, empty, C_LINE, -1);', 'sin_imagen(u0, v0, TATE_THUMB_W);')
+          
+          # Descargas como PNG en las carpetas de cada juego
+          A = 'source/art.c'
+          p = Path(A); s = p.read_text()
+          i = s.index('static int save_image'); j = s.index('static char *encode', i)
+          s = s[:i] + '''static void art_file(char *out, size_t cap, const char *path, int slot, int crear) {
+            const char *slash = strrchr(path, '/'), *dot = strrchr(slash, '.');
+            int dir = (int)(slash - path);
+            int len = dot ? (int)(dot - slash - 1) : (int)strlen(slash + 1);
+            const char *sub = slot ? "Named_Snaps" : "Named_Titles";
+            if (crear) {
+              snprintf(out, cap, "%.*s/%s", dir, path, sub);
+              mkdir(out, 0777);
+            }
+            snprintf(out, cap, "%.*s/%s/%.*s.png", dir, path, sub, len, slash + 1);
+          }
+          
+          ''' + s[j:]
+          i = s.index('  char display[192];'); j = s.index('    struct statvfs st;', i)
+          s = s[:i] + '''  (void)title;
+            for (int slot = 0; slot < 2; slot++) {
+              char file[ROM_PATH + 32];
+              struct stat old;
+              art_file(file, sizeof file, path, slot, 0);
+              if (!(m.mask >> slot & 1) || !stat(file, &old))
+                continue;
+          ''' + s[j:]
+          s = s.replace('if (!save_image(m.key, slot)) {', '''art_file(file, sizeof file, path, slot, 1);
+              FILE *f = fopen(file, "wb");
+              int ok = f && fwrite(png_data, 1, n, f) == (size_t)n;
+              if (f && fclose(f)) ok = 0;
+              if (!ok) {
+                remove(file);''')
+          s = s.replace('static uint64_t seen[8192];\n', '').replace('  memset(seen, 0, sizeof seen);\n', '')
+          p.write_text(s)
+          
+          es = dict(x.split('=', 1) for x in '''MENU MUSIC=MUSICA DEL MENU
+          TOGGLE MENU MUSIC=ACTIVAR O QUITAR
+          BUTTON LAYOUT=BOTONES
+          CONFIGURE USB BUTTONS=CONFIGURAR MANDO USB
+          PAUSE TRIGGER=BOTON DE PAUSA
+          IN-GAME PAUSE TRIGGER=PAUSA EN EL JUEGO
+          MENU A/B=MENU A/B
+          SWAP OK AND BACK IN MENUS=INVERTIR OK Y VOLVER
+          WIRELESS SD ACCESS=ACCESO INALAMBRICO
+          CHECK FOR UPDATES=ACTUALIZACIONES
+          SIGNED GITHUB RELEASES=VERSIONES DE GITHUB
+          DOWNLOAD MISSING ENGINES=DESCARGAR MOTORES
+          DOWNLOAD MISSING THUMBNAILS=DESCARGAR IMAGENES
+          GET TITLE AND GAMEPLAY ART=PORTADAS Y CAPTURAS
+          CHANGE PIN=CAMBIAR PIN
+          CHANGE 4-DIGIT SECURITY PIN=PIN DE 4 DIGITOS
+          WII MENU=MENU WII
+          RETURN TO THE WII SYSTEM MENU=VOLVER AL MENU WII
+          HOMEBREW CHANNEL=CANAL HOMEBREW
+          OPEN THE HOMEBREW CHANNEL=ABRIR HOMEBREW
+          REBOOT=REINICIAR
+          HOT RESET THE CONSOLE=REINICIAR CONSOLA
+          POWER OFF=APAGAR
+          SHUT THE CONSOLE DOWN=APAGAR CONSOLA
+          SETTINGS=AJUSTES
+          CONSOLE=CONSOLA
+          POWER=ENERGIA
+          SYSTEM=SISTEMA
+          ON=SI
+          OFF=NO
+          TITLE=PORTADA
+          SNAP=CAPTURA
+          LOADING=CARGANDO
+          LOADING LIBRARY...=CARGANDO...
+          READING GAMES=LEYENDO JUEGOS
+          PLEASE WAIT=ESPERA
+          [PLAY ONLINE]=[JUGAR ONLINE]
+          BROWSE GAMES AND FOLDERS=JUEGOS Y CARPETAS
+          NATIVE WII HOMEBREW GAMES=JUEGOS HOMEBREW WII
+          VERTICAL GAMES  /  TOP AT LEFT=JUEGOS VERTICALES
+          %d GAMES=%d JUEGOS
+          NO GAMES  A BACK=SIN JUEGOS  A VOLVER
+          NO GAMES  B BACK=SIN JUEGOS  B VOLVER
+          NO GAMES FOUND  A BACK=SIN JUEGOS  A VOLVER
+          NO GAMES FOUND  B BACK=SIN JUEGOS  B VOLVER
+          NO SD CARD=SIN USB
+          CHECK SD CARD=REVISA EL USB
+          CHECK SD - SETUP FAILED=REVISA EL USB
+          CHECK SD BEFORE RESTART=REVISA EL USB
+          SD READ FAILED=ERROR LEYENDO USB
+          SD SPACE UNKNOWN=ESPACIO USB ?
+          SD FREE=USB LIBRE
+          SAVED TO SD=GUARDADO EN USB
+          SAVED ON SD=GUARDADO EN USB
+          SAVE TO SD=GUARDAR EN USB
+          SD MENU MUSIC=MUSICA DEL USB
+          UNMOUNTS SD=DESMONTA EL USB
+          NO KEY ON SD=SIN CLAVE EN USB
+          LAN SD BRIDGE=USB POR RED
+          SET GITHUB.TXT ON SD=FALTA GITHUB.TXT
+          SD MENU FAILED - USING BUILT-IN=FALLO EL MENU DEL USB
+          SAVES TO SD  /  KEEPS YOUR ART=SE GUARDA EN USB
+          CHECK SD FREE SPACE=USB SIN ESPACIO
+          CHECK SD WRITE ACCESS=NO SE PUDO GUARDAR
+          GAME MISSING - RESCAN WITH B=FALTA EL JUEGO
+          INVALID GAME PATH=RUTA NO VALIDA
+          SAVE FAILED=NO SE GUARDO
+          PIN UPDATED=PIN CAMBIADO
+          OUT OF MEMORY=SIN MEMORIA
+          MOD PATCH FAILED=FALLO EL PARCHE
+          LAUNCHING MOD=ABRIENDO MOD
+          ALL SUPPORTED SYSTEMS=TODOS LOS SISTEMAS
+          ONE SYSTEM AND TITLE PER IMAGE=UNA IMAGEN POR JUEGO
+          NO FILES OR LIST SENT=NO SE ENVIAN ARCHIVOS
+          %s DOWNLOAD     %s SKIP=%s BAJAR      %s SALTAR
+          STOPPING=DETENIENDO
+          CHECKING FOR MISSING ART=BUSCANDO IMAGENES
+          %d CHECKED   %d SAVED=%d REVISADOS %d GUARDADOS
+          %d REQUESTS   %d UNMATCHED=%d PEDIDOS %d SIN DATOS
+          RUN AGAIN TO RESUME=REPITE PARA SEGUIR
+          %s CANCEL=%s CANCELAR
+          %s BACK=%s VOLVER
+          %s SELECT=%s ELEGIR
+          CANNOT START DOWNLOAD=NO SE PUDO BAJAR
+          DOWNLOAD COMPLETE=DESCARGA COMPLETA
+          STOPPED - RESUME IN SYSTEM=DETENIDO
+          NO SUPPORTED GAMES=SIN JUEGOS
+          NO MATCHING ART NEEDED=NADA QUE BAJAR
+          CHECK NETWORK OR CLOCK=REVISA RED Y HORA
+          DONE - CHECK ROM FOLDERS=LISTO - REVISA ROMS
+          SAVES STATE &=GUARDA TODO Y
+          RELOADS SYSTEM=REINICIA
+          TAP %s TWICE=PULSA %s 2 VECES
+          TAP %s NOW=PULSA %s YA
+          %s TO CANCEL=%s CANCELA
+          POWER OFF WII=APAGAR WII
+          REBOOT ARMED=CONFIRMA
+          SHUTDOWN ARMED=CONFIRMA
+          PRESS ANY BUTTON=PULSA UN BOTON'''.split('\n'))
+          for f in (M, 'source/art_ui.h', A, 'source/online_wii.h'):
+              p = Path(f); s = p.read_text()
+              for k, v in es.items():
+                  s = s.replace('"%s"' % k, '"%s"' % v)
+              p.write_text(s)
           PY
           python3 ../hdd.py
       - name: Compilar y firmar
@@ -277,8 +567,8 @@ jobs:
           cp src/dist/scanline.dol out/apps/menu240/factory.dol
           cp src/dist/scanline.sig out/apps/menu240/factory.sig
           sed -i 's#"sd:/#"usb:/#g' out/apps/retroarch-*/retroarch.cfg
-          cd out && zip -qr ../Scanline-HDD-v6.zip .
+          cd out && zip -qr ../Scanline-HDD-v7.zip .
       - uses: actions/upload-artifact@v4
         with:
-          name: Scanline-HDD-v6
-          path: Scanline-HDD-v6.zip
+          name: Scanline-HDD-v7
+          path: Scanline-HDD-v7.zip
