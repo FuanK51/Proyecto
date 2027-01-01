@@ -128,7 +128,7 @@ jobs:
           sub('source/launch.c', 'present(path) &&\n#endif', '(browse_on || present(path)) &&\n#endif')
           sub('source/launch.c', '#include <ctype.h>', '#include <ctype.h>\n#include <stdlib.h>')
           sub('source/launch.c', 'if (core == GENESIS && !strcasecmp(name, "Sega CD")) continue;',
-              'if (core == GENESIS && !strcasecmp(name, "Sega CD")) continue;\n\t\t\tif (browse_on && browsable(core)) { if (!visit(path, "/")) break; continue; }')
+              'if (core == GENESIS && !strcasecmp(name, "Sega CD")) continue;\n\t\t\tif (!strncmp(name, "Named_", 6)) continue;\n\t\t\tif (browse_on && browsable(core)) { if (!visit(path, "/")) break; continue; }')
           sub('source/launch.c', 'int scan_roms(enum core core, int folder, rom_visitor visit)\n{',
               r'''static rom_visitor rec_visit;
           static FILE *rec;
@@ -191,49 +191,46 @@ jobs:
           sub('source/main.c', 'if ((k & K_B) && tab == T_GAMES && library >= 0) games(',
               'if ((k & K_B) && tab == T_GAMES && library >= 0 && browse_dir[0]) {\n\t\t\t\t*strrchr(browse_dir, \'/\') = 0;\n\t\t\t\tgames(library, 0, false);\n\t\t\t}\n\t\t\telse if ((k & K_B) && tab == T_GAMES && library >= 0) games(')
 
+          # IMAGENES sueltas: <carpeta>/Named_Titles y Named_Snaps
+          q = Path('source/art.c')
+          q.write_text(q.read_text() + r'''
+          int art_load_png(const char *file, image_t *out)
+          {
+          	FILE *f = fopen(file, "rb");
+          	if (!f) return 0;
+          	size_t n = fread(png_data, 1, sizeof png_data, f);
+          	int whole = feof(f);
+          	fclose(f);
+          	if (!n || !whole || !decode(n)) return 0;
+          	*out = image;
+          	return 1;
+          }
+          ''')
           sub('source/thumbs.c', 'void thumbs_update(int core, const char *title, bool moving)\n{',
-              r'''/* thumbs.pak junto a las ROMs; la clave es el nombre del archivo sin extension. */
+              r'''#if !defined(FORWARDER) && !defined(GECKO_BOOT)
+          int art_load_png(const char *file, image_t *out);
+          #endif
           static void folder_art(const char *path)
           {
+          #if !defined(FORWARDER) && !defined(GECKO_BOOT)
+          	static const char *const dir[2] = { "Named_Titles", "Named_Snaps" };
           	const char *slash = path ? strrchr(path, '/') : NULL;
           	if (!slash) return;
-          	char file[ROM_PATH + 16], stem[256];
-          	snprintf(file, sizeof(file), "%.*s/thumbs.pak", (int)(slash - path), path);
-          	FILE *f = fopen(file, "rb");
-          	if (!f) return;
-          	uint32_t hdr[4];
-          	if (fread(hdr, sizeof(hdr), 1, f) == 1 && !memcmp(hdr, "M24T", 4)) {
-          		snprintf(stem, sizeof(stem), "%s", slash + 1);
-          		char *dot = strrchr(stem, '.');
-          		if (dot) *dot = 0;
-          		uint64_t h = game_hash(stem);
-          		int lo = 0, hi = (int)be32(hdr[3]);
-          		while (lo < hi) {
-          			int mid = (lo + hi) / 2;
-          			unsigned char r[16];
-          			if (fseek(f, 16 + (long)mid * 16, SEEK_SET) || fread(r, 16, 1, f) != 1) break;
-          			uint64_t key = 0;
-          			for (int i = 0; i < 8; i++) key = key << 8 | r[i];
-          			if (key < h) lo = mid + 1;
-          			else if (key > h) hi = mid;
-          			else {
-          				for (int j = 0; j < 2; j++) {
-          					const unsigned char *o = r + 8 + j * 4;
-          					long off = (long)o[0] << 24 | o[1] << 16 | o[2] << 8 | o[3];
-          					if (!off || fseek(f, off, SEEK_SET) || fread(&pair[j], sizeof(image_t), 1, f) != 1) continue;
-          					for (int i = 0; i < 256; i++) pair[j].palette[i] = be32(pair[j].palette[i]);
-          					present[j] = true;
-          				}
-          				break;
-          			}
-          		}
+          	const char *dot = strrchr(slash, '.');
+          	int len = dot ? (int)(dot - slash - 1) : (int)strlen(slash + 1);
+          	for (int j = 0; j < 2; j++) {
+          		char file[ROM_PATH + 32];
+          		snprintf(file, sizeof(file), "%.*s/%s/%.*s.png", (int)(slash - path), path, dir[j], len, slash + 1);
+          		if (art_load_png(file, &pair[j])) present[j] = true;
           	}
-          	fclose(f);
+          #else
+          	(void)path;
+          #endif
           }
 
           void thumbs_update(int core, const char *title, bool moving)
           {''')
-          sub('source/thumbs.c', 'load_pair();\n#if', 'load_pair();\n\t\tif (!present[0] && !present[1]) folder_art(path);\n#if')
+          sub('source/thumbs.c', 'load_pair();\n#if', 'load_pair();\n\t\tfolder_art(path);\n#if')
 
           # 2.4.2: no ocultar hacks
           sub('source/launch.c', 'if (rom_is_hack_filename(name)) continue;', '')
@@ -280,8 +277,8 @@ jobs:
           cp src/dist/scanline.dol out/apps/menu240/factory.dol
           cp src/dist/scanline.sig out/apps/menu240/factory.sig
           sed -i 's#"sd:/#"usb:/#g' out/apps/retroarch-*/retroarch.cfg
-          cd out && zip -qr ../Scanline-HDD-v5.zip .
+          cd out && zip -qr ../Scanline-HDD-v6.zip .
       - uses: actions/upload-artifact@v4
         with:
-          name: Scanline-HDD-v5
-          path: Scanline-HDD-v5.zip
+          name: Scanline-HDD-v6
+          path: Scanline-HDD-v6.zip
