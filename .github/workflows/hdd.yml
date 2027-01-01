@@ -106,6 +106,19 @@ jobs:
           # ARREGLO: el driver de mandos USB abria y cerraba el disco duro
           sub('source/usbpad.c', 'void usbpad_init(void)\n{\n', 'void usbpad_init(void)\n{\n\treturn;\n')
           sub('source/usbpad.c', 'static void scan(void)\n{\n', 'static void scan(void)\n{\n\treturn;\n')
+
+          # Listar juegos de TODAS las subcarpetas
+          q = Path('source/launch.c')
+          t = q.read_text()
+          a = t.index('if (core == NES && !depth && strcasecmp(name, "US")')
+          fin = 'if (core == GENESIS || core == FDS) continue;'
+          b = t.index(fin, a) + len(fin)
+          q.write_text(t[:a] + 'if (core == GENESIS && !strcasecmp(name, "Sega CD")) continue;' + t[b:])
+          sub('source/launch.c', 'core == GBC ? "Licensed" : NULL', 'NULL')
+
+          # Soltar el USB antes de abrir el emulador
+          sub('source/main.c', 'if (sd_ok) { fatUnmount("sd:"); sd_ok = false; }',
+              'if (sd_ok) { fatUnmount("sd:"); sd_ok = false; __io_usbstorage.shutdown(); USB_Deinitialize(); }')
           PY
           python3 ../hdd.py
       - name: Compilar y firmar
@@ -126,8 +139,8 @@ jobs:
           cp src/dist/scanline.dol out/apps/menu240/factory.dol
           cp src/dist/scanline.sig out/apps/menu240/factory.sig
           sed -i 's#"sd:/#"usb:/#g' out/apps/retroarch-*/retroarch.cfg
-          cd out && zip -qr ../Scanline-HDD-fix.zip .
+          cd out && zip -qr ../Scanline-HDD-v3.zip .
       - uses: actions/upload-artifact@v4
         with:
-          name: Scanline-HDD-fix
-          path: Scanline-HDD-fix.zip
+          name: Scanline-HDD-v3
+          path: Scanline-HDD-v3.zip
