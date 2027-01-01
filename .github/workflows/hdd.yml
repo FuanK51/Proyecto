@@ -102,6 +102,10 @@ jobs:
           int scan_roms('''
           sub('source/launch.c', 'int scan_roms(', diag)
           sub('source/launch.c', 'return walk(core, path, 0, visit);', 'return diag(path, walk(core, path, 0, visit));')
+
+          # ARREGLO: el driver de mandos USB abria y cerraba el disco duro
+          sub('source/usbpad.c', 'void usbpad_init(void)\n{\n', 'void usbpad_init(void)\n{\n\treturn;\n')
+          sub('source/usbpad.c', 'static void scan(void)\n{\n', 'static void scan(void)\n{\n\treturn;\n')
           PY
           python3 ../hdd.py
       - name: Compilar y firmar
@@ -122,8 +126,8 @@ jobs:
           cp src/dist/scanline.dol out/apps/menu240/factory.dol
           cp src/dist/scanline.sig out/apps/menu240/factory.sig
           sed -i 's#"sd:/#"usb:/#g' out/apps/retroarch-*/retroarch.cfg
-          cd out && zip -qr ../Scanline-HDD-diag.zip .
+          cd out && zip -qr ../Scanline-HDD-fix.zip .
       - uses: actions/upload-artifact@v4
         with:
-          name: Scanline-HDD-diag
-          path: Scanline-HDD-diag.zip
+          name: Scanline-HDD-fix
+          path: Scanline-HDD-fix.zip
