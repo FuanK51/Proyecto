@@ -443,6 +443,12 @@ jobs:
           s = s.replace('static uint64_t seen[8192];\n', '').replace('  memset(seen, 0, sizeof seen);\n', '')
           p.write_text(s)
           
+          # ===== Quitar la opcion de actualizar la app =====
+          p = Path(M); s = p.read_text()
+          s, n = re.subn(r'\{\s*"CHECK FOR UPDATES"[^{}]*\bA_UPDATE\s*\},?[ \t]*\n?', '', s)
+          assert n == 1, ('menu actualizar', n)
+          p.write_text(s)
+
           es = dict(x.split('=', 1) for x in '''MENU MUSIC=MUSICA DEL MENU
           TOGGLE MENU MUSIC=ACTIVAR O QUITAR
           BUTTON LAYOUT=BOTONES
@@ -644,6 +650,1037 @@ jobs:
                 continue;
               }
           ''')
+
+          # ===== v10: GameCube (Nintendont) y Wii (WiiFlow) =====
+          sub('source/launch.h', 'HOMEBREW, CORES };', 'HOMEBREW, GAMECUBE, WII, CORES };')
+          sub('source/launch.c', 'ARCADE, PCFPS, HOMEBREW,', 'GAMECUBE, WII, ARCADE, PCFPS, HOMEBREW,')
+          sub('source/launch.c', '\t[HOMEBREW] = {"HOMEBREW",',
+              '\t[GAMECUBE] = {"NINTENDO GAMECUBE", "sd:/games", "sd:/apps/nintendont/boot.dol", "|iso|gcm|ciso|", "GC"},\n'
+              '\t[WII] = {"NINTENDO WII", "sd:/wbfs", "sd:/apps/wiiflow/boot.dol", "|wbfs|", "WII"},\n'
+              '\t[HOMEBREW] = {"HOMEBREW",')
+          sub('source/thumbs.c', '[HOMEBREW]="homebrew"', '[HOMEBREW]="homebrew", [GAMECUBE]="gamecube", [WII]="wii"')
+          sub('source/launch.c', 'core != PCFPS && core != HOMEBREW && core != WIIWARE;',
+              'core != PCFPS && core != HOMEBREW && core != WIIWARE &&\n\t       core != GAMECUBE && core != WII;')
+          # Un juego por carpeta (o archivo suelto); el nombre sale de la carpeta
+          sub('source/launch.c', 'int scan_roms(enum core core, int folder, rom_visitor visit)\n{',
+              r'''static int disc_file(enum core core, const char *name)
+          {
+          	const char *ext = strrchr(name, '.');
+          	if (!ext || *name == '.' || !strncasecmp(name, "disc2", 5)) return 0;
+          	if (core == WII) return !strcasecmp(ext, ".wbfs");
+          	return !strcasecmp(ext, ".iso") || !strcasecmp(ext, ".gcm") || !strcasecmp(ext, ".ciso");
+          }
+
+          static int scan_discs(enum core core, rom_visitor visit)
+          {
+          	DIR *d = opendir(systems[core].root);
+          	if (!d) return 0;
+          	struct dirent *de;
+          	while ((de = readdir(d))) {
+          		if (*de->d_name == '.') continue;
+          		char path[ROM_PATH], title[128];
+          		if (snprintf(path, sizeof(path), "%s/%s", systems[core].root, de->d_name) >= (int)sizeof(path)) continue;
+          		struct stat st;
+          		if (stat(path, &st)) continue;
+          		snprintf(title, sizeof(title), "%s", de->d_name);
+          		if (S_ISDIR(st.st_mode)) {
+          			DIR *sub = opendir(path);
+          			if (!sub) continue;
+          			struct dirent *f;
+          			int found = 0;
+          			while (!found && (f = readdir(sub))) {
+          				size_t n = strlen(path);
+          				if (!disc_file(core, f->d_name) || n + strlen(f->d_name) + 2 > sizeof(path)) continue;
+          				snprintf(path + n, sizeof(path) - n, "/%s", f->d_name);
+          				found = 1;
+          			}
+          			closedir(sub);
+          			if (!found) continue;
+          		} else {
+          			if (!disc_file(core, de->d_name)) continue;
+          			char *dot = strrchr(title, '.');
+          			if (dot) *dot = 0;
+          		}
+          		char *id = strrchr(title, '[');
+          		if (id && id > title + 1) id[-1] = 0;
+          		if (!visit(path, title)) break;
+          	}
+          	closedir(d);
+          	return 0;
+          }
+
+          int scan_roms(enum core core, int folder, rom_visitor visit)
+          {''')
+          sub('source/launch.c', 'if (core == HOMEBREW) return scan_homebrew(visit);',
+              'if (core == HOMEBREW) return scan_homebrew(visit);\n\tif (core == GAMECUBE || core == WII) return scan_discs(core, visit);')
+
+          # Arranque directo
+          sub('source/main.c', 'static const char *launch_entry(entry_t *e)\n{',
+              r'''typedef struct {
+          	u32 magic, version, config, video, language;
+          	char game_path[255], cheat_path[255];
+          	u32 max_pads, game_id;
+          	u8 memcard_blocks;
+          	s8 video_scale, video_offset;
+          	u8 net_profile;
+          	u32 gamepad_slot;
+          } nin_cfg_t;
+
+          static const char *disc_command(command_t *c, enum core core, const char *path)
+          {
+          	char id[7] = {0};
+          	const char *ext = strrchr(path, '.');
+          	long at = core == WII ? 0x200 : (ext && !strcasecmp(ext, ".ciso")) ? 0x8000 : 0;
+          	FILE *f = fopen(path, "rb");
+          	if (!f) return "FALTA EL JUEGO";
+          	int ok = !fseek(f, at, SEEK_SET) && fread(id, 1, 6, f) == 6;
+          	fclose(f);
+          	if (!ok) return "NO SE PUDO LEER EL ID";
+          	if (!command_add(c, systems[core].dol)) return "RUTA NO VALIDA";
+          	if (core == WII) return command_add(c, id) ? NULL : "RUTA NO VALIDA";
+          	nin_cfg_t n;
+          	memset(&n, 0, sizeof(n));
+          	n.magic = 0x01070CF6;
+          	n.version = 0x0000000B;
+          	n.config = (1 << 3) | (1 << 7) | (1 << 10); /* memcard, autoboot, USB */
+          	n.language = 0xFFFFFFFFu;
+          	n.max_pads = 4;
+          	n.memcard_blocks = 2;
+          	memcpy(&n.game_id, id, 4);
+          	if (strlen(path + 3) >= sizeof(n.game_path)) return "RUTA MUY LARGA";
+          	strcpy(n.game_path, path + 3); /* sin "sd:" */
+          	if (c->length + sizeof(n) + 1 >= sizeof(c->bytes)) return "RUTA MUY LARGA";
+          	memcpy(c->bytes + c->length, &n, sizeof(n));
+          	c->length += sizeof(n) + 1;
+          	c->bytes[c->length - 1] = 0;
+          	c->bytes[c->length] = 0;
+          	c->count++;
+          	return NULL;
+          }
+
+          static const char *launch_entry(entry_t *e)
+          {''')
+          sub('source/main.c', 'if (!game_command(&cmd, library, e->path)) return "RUTA NO VALIDA";',
+              'if (library == GAMECUBE || library == WII) {\n'
+              '\t\t\tconst char *error = disc_command(&cmd, library, e->path);\n'
+              '\t\t\treturn error ? error : launch_dol(&cmd, false);\n'
+              '\t\t}\n'
+              '\t\tif (!game_command(&cmd, library, e->path)) return "RUTA NO VALIDA";')
+
+          # Conservar el acceso al hardware (Nintendont lo necesita)
+          sub('source/main.c', 'if (IOS_ReloadIOS(58) >= 0)', 'keep_ahbprot();\n\t\t\tif (IOS_ReloadIOS(58) >= 0)')
+          m = Path('source/main.c')
+          s = m.read_text()
+          at = s.rindex('\nint main(')
+          m.write_text(s[:at] + r'''
+          #if !defined(FORWARDER) && !defined(GECKO_BOOT)
+          /* Parche de postloader, el mismo que usa WiiFlow */
+          static void keep_ahbprot(void)
+          {
+          	static const u16 check[] = {0x685B, 0x22EC, 0x0052, 0x189B, 0x681B, 0x4698, 0x07DB};
+          	if (*(vu32 *)0xCD800064 != 0xFFFFFFFF) return;
+          	*(vu16 *)0xCD8B420A = 0;
+          	for (u16 *p = (u16 *)0x939F0000; p < (u16 *)0x939F0000 + 0x4000; p++) {
+          		if (memcmp(p, check, sizeof(check))) continue;
+          		p[4] = 0x23FF;
+          		DCFlushRange(p + 4, 2);
+          		break;
+          	}
+          	*(vu16 *)0xCD8B420A = 1;
+          }
+          #endif
+          ''' + s[at:])
+
+          # ===== v11: imagenes de GameCube y Wii =====
+          A = 'source/art.c'
+          sub(A, '[22] = "Sega - Mega-CD - Sega CD",',
+              '[22] = "Sega - Mega-CD - Sega CD",\n    [GAMECUBE] = "Nintendo - GameCube",\n    [WII] = "Nintendo - Wii",')
+          sub(A, 'static unsigned char png_data[384 * 1024];', 'static unsigned char png_data[1024 * 1024];')
+          sub(A, 'static int visit(const char *path, const char *title) {',
+              r'''/* Nombre del juego: la carpeta (o el archivo suelto), sin el [ID] */
+          static void disc_name(char *out, size_t cap, const char *path) {
+            const char *file = strrchr(path, '/') + 1;
+            size_t root = strlen(systems[core].root);
+            if ((size_t)(file - 1 - path) > root) {
+              const char *dir = file - 1;
+              while (dir > path && dir[-1] != '/')
+                dir--;
+              snprintf(out, cap, "%.*s", (int)(file - 1 - dir), dir);
+            } else {
+              snprintf(out, cap, "%s", file);
+              char *dot = strrchr(out, '.');
+              if (dot)
+                *dot = 0;
+            }
+            char *id = strrchr(out, '[');
+            if (id && id > out + 1)
+              id[-1] = 0;
+            for (char *p = out; *p; ++p)
+              if (strchr("&*:`<>?|", *p))
+                *p = '_';
+          }
+
+          static int visit(const char *path, const char *title) {''')
+          sub(A, 'match_t m = art_match(core, path);\n  if (!m.mask) {',
+              'match_t m = art_match(core, path);\n  int disc = core == GAMECUBE || core == WII;\n  if (disc)\n    m.mask = 3;\n  if (!m.mask) {')
+          s = Path(A).read_text()
+          i = s.index('    char url[1024];')
+          j = s.index('    if (n < 0 || !decode(n)) {', i)
+          s = s[:i] + '''    static const char *const region[] = {
+                  "", " (USA)", " (Europe)", " (Japan)", " (USA) (En,Fr,Es)",
+                  " (Europe) (En,Fr,De,Es,It)", " (USA, Europe)",
+                  " (USA, Canada)", " (Europe, Australia) (En,Fr,De,Es,It)"};
+              char base[192];
+              int first = 0, last = 0, n = -1;
+              if (disc) {
+                disc_name(base, sizeof base, path);
+                first = strchr(base, '(') ? 0 : 1;
+                last = first ? 8 : 0;
+              }
+              for (int r = first; r <= last && n < 0; r++) {
+                char name[256];
+                if (disc)
+                  snprintf(name, sizeof name, "%s%s", base, region[r]);
+                else
+                  snprintf(name, sizeof name, "%s", m.name);
+                char url[1024];
+                char *p = encode(url, systems_art[core]);
+                p += sprintf(p, "/Named_%s/", slot ? "Snaps" : "Titles");
+                strcpy(encode(p, name), ".png");
+                // Serial requests with a minimum gap. Stop on service or TLS failure.
+                if (art.requests)
+                  for (int j = 0; j < 2 && !art.stop; j++)
+                    usleep(50000);
+                if (art.stop)
+                  return 0;
+                art.requests++;
+                n = art_fetch(url, png_data, sizeof png_data);
+                if (art.stop)
+                  return 0;
+                if (!n) {
+                  art.result = "REVISA RED Y HORA";
+                  return 0;
+                }
+              }
+          ''' + s[j:]
+          Path(A).write_text(s)
+
+          # ===== v12: buscar nombres parecidos =====
+          Path('source/fuzzy.h').write_text(r'''#pragma once
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <ctype.h>
+          /* Busca el nombre oficial mas parecido en menu240/names/<sistema>.txt */
+          #define FZ_TOK 24
+          typedef struct { char key[200]; char tok[FZ_TOK][32]; int n; } fz_t;
+
+          static void fz_norm(fz_t *o, const char *s) {
+            char clean[256]; int len = 0, depth = 0;
+            const char *p = s; int d = 0;
+            while (isdigit((unsigned char)p[d])) d++;
+            if (d && d <= 4 && (p[d] == '.' || !strncmp(p + d, " - ", 3))) /* numeracion "012 - " */
+              { p += d; while (*p == '.' || *p == '-' || *p == ' ') p++; }
+            for (; *p && len < 254; p++) {
+              unsigned char c = *p;
+              if (c == '(' || c == '[') { depth++; continue; }
+              if (c == ')' || c == ']') { if (depth) depth--; continue; }
+              if (depth) continue;
+              if (c == 0xC3 && p[1]) { /* acentos */
+                unsigned char a = (unsigned char)*++p | 0x20;
+                c = a >= 0xA0 && a <= 0xA5 ? 'a' : a >= 0xA8 && a <= 0xAB ? 'e' : a >= 0xAC && a <= 0xAF ? 'i' :
+                    a >= 0xB2 && a <= 0xB6 ? 'o' : a >= 0xB9 && a <= 0xBC ? 'u' : a == 0xB1 ? 'n' : ' ';
+              }
+              if (c == '\'') continue;
+              clean[len++] = isalnum(c) ? tolower(c) : ' ';
+            }
+            clean[len] = 0;
+            static const char *const roman[] = {"ii", "iii", "iv", "v", "vi", "vii", "viii", "ix"};
+            o->n = 0; o->key[0] = 0;
+            char *q = clean;
+            while (*q && o->n < FZ_TOK) {
+              while (*q == ' ') q++;
+              if (!*q) break;
+              char t[32]; int k = 0;
+              while (*q && *q != ' ') { if (k < 31) t[k++] = *q; q++; }
+              t[k] = 0;
+              if (!strcmp(t, "the") || !strcmp(t, "a") || !strcmp(t, "an") || !strcmp(t, "and")) continue;
+              for (int r = 0; r < 8; r++) if (!strcmp(t, roman[r])) { snprintf(t, sizeof t, "%d", r + 2); break; }
+              strcpy(o->tok[o->n++], t);
+              if (strlen(o->key) + strlen(t) < sizeof o->key) strcat(o->key, t);
+            }
+          }
+
+          static int fz_isnum(const char *t) { return isdigit((unsigned char)*t) && strlen(t) < 3; }
+          /* las secuelas no se mezclan: los numeros deben coincidir */
+          static int fz_has(const fz_t *a, const char *t) {
+            for (int i = 0; i < a->n; i++) if (!strcmp(a->tok[i], t)) return 1;
+            return 0;
+          }
+          static int fz_bigram(const char *a, const char *b) {
+            int na = (int)strlen(a) - 1, nb = (int)strlen(b) - 1, hit = 0;
+            if (na < 1 || nb < 1 || nb >= 200) return 0;
+            char used[200] = {0};
+            for (int i = 0; i < na; i++)
+              for (int j = 0; j < nb; j++)
+                if (!used[j] && a[i] == b[j] && a[i + 1] == b[j + 1]) { used[j] = 1; hit++; break; }
+            return 200 * hit / (na + nb);
+          }
+
+          /* 0 = no sirve; mas alto = mas parecido */
+          static int fz_score(const fz_t *rom, const fz_t *c) {
+            if (!rom->n || !c->n) return 0;
+            if (!strcmp(rom->key, c->key)) return 1000;
+            int common = 0, pre = 0;
+            for (int i = 0; i < c->n; i++) common += fz_has(rom, c->tok[i]);
+            while (pre < rom->n && pre < c->n && !strcmp(rom->tok[pre], c->tok[pre])) pre++;
+            /* hack o edicion: "Juego Base - Algo" */
+            if (pre == c->n && pre >= 2 && rom->n > pre && !fz_isnum(rom->tok[pre]))
+              return 700 + pre * 10;
+            for (int i = 0; i < rom->n; i++) if (fz_isnum(rom->tok[i]) && !fz_has(c, rom->tok[i])) return 0;
+            for (int i = 0; i < c->n; i++) if (fz_isnum(c->tok[i]) && !fz_has(rom, c->tok[i])) return 0;
+            /* nombre corto: falta el subtitulo */
+            if (pre == rom->n && pre >= 2) return 650 - (c->n - pre) * 10;
+            int dice = 200 * common / (rom->n + c->n);
+            if (dice >= 80) return 500 + dice;
+            if (abs((int)strlen(rom->key) - (int)strlen(c->key)) <= 4) {
+              int bg = fz_bigram(rom->key, c->key);
+              if (bg >= 82) return 400 + bg;
+            }
+            return 0;
+          }
+
+          static int fz_region(const char *rom, const char *name) {
+            static const char *const reg[] = {"USA", "World", "Europe", "Spain", "Japan"};
+            static const int pts[] = {60, 55, 40, 35, 10};
+            int s = 0;
+            for (int i = 0; i < 5; i++) if (strstr(name, reg[i])) {
+              if (pts[i] > s) s = pts[i];
+              const char *r = strchr(rom, '(');
+              if (r && strstr(r, reg[i])) s = 90;
+            }
+            if (strstr(name, "(Beta") || strstr(name, "(Proto") || strstr(name, "(Demo") || strstr(name, "[")) s -= 50;
+            return s * 1000 - (int)strlen(name);
+          }
+
+          /* list: nombres separados por '\n' */
+          static int fz_find(const char *list, const char *rom, char *out, size_t cap) {
+            static fz_t r, c;
+            fz_norm(&r, rom);
+            int best = 0, breg = -1000000;
+            for (const char *p = list; *p;) {
+              const char *e = strchr(p, '\n');
+              size_t n = e ? (size_t)(e - p) : strlen(p);
+              char name[200];
+              if (n && n < sizeof name) {
+                memcpy(name, p, n); name[n] = 0;
+                if (!strcasecmp(name, rom)) { snprintf(out, cap, "%s", name); return 1; }
+                fz_norm(&c, name);
+                int s = fz_score(&r, &c);
+                if (s && s >= best) {
+                  int g = fz_region(rom, name);
+                  if (s > best || g > breg) { best = s; breg = g; snprintf(out, cap, "%s", name); }
+                }
+              }
+              p += n + (e != NULL);
+            }
+            return best > 0;
+          }
+          ''')
+          sub(A, '#include "art.h"', '#include "art.h"\n#include <stdlib.h>\n#include <strings.h>\n#include "fuzzy.h"')
+          sub(A, 'static int visit(const char *path, const char *title) {', r'''static char *fz_list;
+          static int fz_core = -1;
+
+          static char *fz_read(const char *file) {
+            FILE *f = fopen(file, "rb");
+            if (!f)
+              return NULL;
+            long n = fseek(f, 0, SEEK_END) ? -1 : ftell(f);
+            char *b = n > 0 && n < 2 * 1024 * 1024 && !fseek(f, 0, SEEK_SET) ? malloc(n + 1) : NULL;
+            if (b)
+              b[fread(b, 1, n, f)] = 0;
+            fclose(f);
+            return b;
+          }
+
+          /* menu240/nombres.txt permite fijar a mano: Mi Archivo = Nombre oficial */
+          static int fz_alias(const char *rom, char *out, size_t cap) {
+            FILE *f = fopen("sd:/menu240/nombres.txt", "r");
+            if (!f)
+              return 0;
+            char line[512];
+            int ok = 0;
+            while (!ok && fgets(line, sizeof line, f)) {
+              line[strcspn(line, "\\r\\n")] = 0;
+              char *eq = strstr(line, " = ");
+              if (!eq)
+                continue;
+              *eq = 0;
+              if (!strcasecmp(line, rom)) {
+                snprintf(out, cap, "%s", eq + 3);
+                ok = 1;
+              }
+            }
+            fclose(f);
+            return ok;
+          }
+
+          static int fz_buscar(const char *path, char *out, size_t cap) {
+            if (core == ARCADE || core == ARCADE_TATE)
+              return 0;
+            char rom[200];
+            if (core == GAMECUBE || core == WII)
+              disc_name(rom, sizeof rom, path);
+            else {
+              snprintf(rom, sizeof rom, "%s", strrchr(path, '/') + 1);
+              char *dot = strrchr(rom, '.');
+              if (dot)
+                *dot = 0;
+            }
+            if (fz_alias(rom, out, cap))
+              return 1;
+            if (fz_core != core) {
+              char file[128];
+              free(fz_list);
+              snprintf(file, sizeof file, "sd:/menu240/names/%s.txt", systems_art[core]);
+              fz_list = fz_read(file);
+              fz_core = core;
+            }
+            return fz_list && fz_find(fz_list, rom, out, cap);
+          }
+
+          static int visit(const char *path, const char *title) {''')
+          sub(A, 'if (disc)\n    m.mask = 3;',
+              'char found[200];\n  int have = 0;\n  for (int slot = 0; slot < 2 && !have; slot++) {\n    char file[ROM_PATH + 32];\n    struct stat old;\n    art_file(file, sizeof file, path, slot, 0);\n    if (stat(file, &old))\n      have = fz_buscar(path, found, sizeof found) ? 1 : -1;\n  }\n  have = have > 0;\n  if (disc || have)\n    m.mask = 3;')
+          sub(A, 'if (disc) {\n      disc_name', 'if (disc && !have) {\n      disc_name')
+          sub(A, 'if (disc)\n        snprintf(name, sizeof name, "%s%s", base, region[r]);',
+              'if (have)\n        snprintf(name, sizeof name, "%s", found);\n      else if (disc)\n        snprintf(name, sizeof name, "%s%s", base, region[r]);')
+          # ===== Nintendo 64 (Wii64) =====
+          if 'NINTENDO 64' not in Path('source/launch.c').read_text():
+              sub('source/launch.h', 'GAMECUBE, WII, CORES };', 'GAMECUBE, WII, N64, CORES };\n_Static_assert(CORES <= 32, "demasiadas consolas para ocultas");')
+              sub('source/launch.c', 'GAMECUBE, WII, ARCADE,', 'N64, GAMECUBE, WII, ARCADE,')
+              sub('source/launch.c', '\t[HOMEBREW] = {"HOMEBREW",',
+                  '\t[N64] = {"NINTENDO 64", "sd:/wii64/roms", "sd:/apps/wii64/boot.dol", "|z64|n64|v64|", "N64"},\n\t[HOMEBREW] = {"HOMEBREW",')
+              sub('source/thumbs.c', '[WII]="wii"', '[WII]="wii", [N64]="n64"')
+              sub('source/art.c', '[WII] = "Nintendo - Wii",', '[WII] = "Nintendo - Wii",\n    [N64] = "Nintendo - Nintendo 64",')
+              # Not64 si esta instalado; si no, Wii64
+              sub('source/main.c', 'if (library == GAMECUBE || library == WII) {',
+                  r'''if (library == N64) {
+          			FILE *not64 = fopen("sd:/apps/not64/boot.dol", "rb");
+          			if (not64) {
+          				/* Not64 recibe opciones y llama "fat:" al disco USB */
+          				fclose(not64);
+          				char rom[ROM_PATH + 16];
+          				snprintf(rom, sizeof(rom), "rompath = \"fat:%s\"", e->path + 3);
+          				if (!command_add(&cmd, "sd:/apps/not64/boot.dol") || !command_add(&cmd, rom) ||
+          				    !command_add(&cmd, "SkipMenu=1")) return "RUTA NO VALIDA";
+          			} else if (!command_add(&cmd, systems[N64].dol) || !command_add(&cmd, e->path))
+          				return "RUTA NO VALIDA";
+          			return launch_dol(&cmd, false);
+          		}
+          		if (library == GAMECUBE || library == WII) {''')
+
+          # ===== FTP en lugar de WiiLink =====
+          p = Path('source/wiilink.c'); s = p.read_text()
+          i = s.index('#if !defined(FORWARDER) && !defined(GECKO_BOOT)')
+          p.write_text(s[:i] + r'''
+          #if !defined(FORWARDER) && !defined(GECKO_BOOT)
+          /* Servidor FTP: sin clave, modo pasivo, sin hilos (se atiende una vez por cuadro).
+             "/" es la raiz del disco USB, montado como sd: */
+          #include <ctype.h>
+          #include <dirent.h>
+          #include <errno.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <strings.h>
+          #include <sys/stat.h>
+          #include <unistd.h>
+
+          #ifdef HW_RVL
+          #include <gccore.h>
+          #include <network.h>
+          #include <fcntl.h>
+          #include <ogc/lwp_watchdog.h>
+          #define ROOT "sd:"
+          #define FTP_PORT 21
+          #define SEND_MAX 1024 /* libogc pierde datos en envios grandes sin bloqueo */
+          static int s_err(int r) { return r; }
+          static int s_socket(void) { return net_socket(AF_INET, SOCK_STREAM, IPPROTO_IP); }
+          static void s_close(int *s) { if (*s >= 0) net_close(*s); *s = -1; }
+          static int s_nonblock(int s) { u32 one = 1; return net_ioctl(s, FIONBIO, &one); }
+          static int s_recv(int s, void *b, int n) { return s_err(net_recv(s, b, n, 0)); }
+          static int s_send(int s, const void *b, int n) { return s_err(net_send(s, b, n, 0)); }
+          static int s_accept(int s) {
+          	struct sockaddr_in a;
+          	socklen_t l = 8;
+          	memset(&a, 0, sizeof a);
+          	return net_accept(s, (struct sockaddr *)&a, &l);
+          }
+          static int s_bind(int s, struct sockaddr_in *a) { a->sin_len = 8; return net_bind(s, (struct sockaddr *)a, sizeof *a); }
+          static int s_listen(int s) { return net_listen(s, 4); }
+          static bool s_again(int r) { return r == -EAGAIN || r == -EWOULDBLOCK || r == -EINTR; }
+          static uint64_t now_ms(void) { return ticks_to_millisecs(gettime()); }
+          #else /* prueba en PC */
+          #include <arpa/inet.h>
+          #include <fcntl.h>
+          #include <netinet/in.h>
+          #include <sys/socket.h>
+          #include <time.h>
+          #define ROOT "ftproot"
+          #define FTP_PORT 2121
+          #define SEND_MAX 1024
+          static int s_socket(void) { int s = socket(AF_INET, SOCK_STREAM, 0), one = 1; setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one); return s; }
+          static void s_close(int *s) { if (*s >= 0) close(*s); *s = -1; }
+          static int s_nonblock(int s) { return fcntl(s, F_SETFL, fcntl(s, F_GETFL) | O_NONBLOCK); }
+          static int s_recv(int s, void *b, int n) { int r = recv(s, b, n, 0); return r < 0 ? -errno : r; }
+          static int s_send(int s, const void *b, int n) { int r = send(s, b, n, MSG_NOSIGNAL); return r < 0 ? -errno : r; }
+          static int s_accept(int s) { int r = accept(s, NULL, NULL); return r < 0 ? -errno : r; }
+          static int s_bind(int s, struct sockaddr_in *a) { return bind(s, (struct sockaddr *)a, sizeof *a); }
+          static int s_listen(int s) { return listen(s, 4); }
+          static bool s_again(int r) { return r == -EAGAIN || r == -EWOULDBLOCK || r == -EINTR; }
+          static uint64_t now_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000; }
+          #endif
+
+          #define SESSIONS 4
+          #define BUF 32768
+          #define PATHMAX WIILINK_MAX_PATH
+          #define MARKER ROOT "/menu240/ftp.on"
+          #define BUDGET_MS 12
+          #define IDLE_MS 300000
+
+          enum { X_NONE, X_LIST, X_NLST, X_RETR, X_STOR };
+
+          typedef struct {
+          	int ctl, pasv, data, xfer;
+          	char cwd[PATHMAX], from[PATHMAX], dir_fs[PATHMAX + 8];
+          	char in[PATHMAX + 32], out[1024];
+          	int in_len, out_len, out_off;
+          	unsigned long long rest;
+          	FILE *file;
+          	DIR *dir;
+          	unsigned char *buf;
+          	int len, off;
+          	uint64_t last;
+          } ftp_t;
+
+          static ftp_t ses[SESSIONS];
+          static int listener = -1;
+          static bool net_up, sd_paused, slots_ready;
+          static int port_seq;
+          static uint32_t my_ip;
+          static wiilink_state_t state = WL_STATE_DISABLED;
+          static char ip_text[24], banner[48];
+          static const wiilink_env_t *env_now;
+          static uint64_t retry_at;
+
+          static void reply(ftp_t *s, const char *fmt, const char *arg) {
+          	int room = (int)sizeof s->out - s->out_len;
+          	if (room <= 2) return;
+          	int n = snprintf(s->out + s->out_len, room, fmt, arg);
+          	s->out_len += n < room ? n : room - 1;
+          }
+
+          /* Las listas guardadas del menu quedan viejas al cambiar archivos. */
+          static void forget_lists(void) {
+          	DIR *d = opendir(ROOT "/menu240/cache");
+          	if (!d) return;
+          	struct dirent *e;
+          	while ((e = readdir(d))) {
+          		char p[PATHMAX];
+          		if (e->d_name[0] == '.' || !strcmp(e->d_name, "last.txt")) continue;
+          		if (snprintf(p, sizeof p, ROOT "/menu240/cache/%s", e->d_name) < (int)sizeof p) remove(p);
+          	}
+          	closedir(d);
+          }
+
+          static void xfer_end(ftp_t *s, const char *msg) {
+          	bool changed = s->xfer == X_STOR;
+          	if (s->file && fclose(s->file) && changed) msg = "452 Error al escribir\r\n";
+          	s->file = NULL;
+          	if (s->dir) closedir(s->dir);
+          	s->dir = NULL;
+          	s_close(&s->data);
+          	s_close(&s->pasv);
+          	free(s->buf);
+          	s->buf = NULL;
+          	s->xfer = X_NONE;
+          	s->len = s->off = 0;
+          	s->rest = 0;
+          	if (changed) forget_lists();
+          	if (msg) reply(s, "%s", msg);
+          }
+
+          static void drop(ftp_t *s) {
+          	xfer_end(s, NULL);
+          	s_close(&s->ctl);
+          }
+
+          /* Ruta virtual normalizada: nunca sale de "/". */
+          static bool resolve(const ftp_t *s, const char *arg, char *out) {
+          	char tmp[PATHMAX * 2];
+          	if (snprintf(tmp, sizeof tmp, "%s/%s", *arg == '/' ? "" : s->cwd, arg) >= (int)sizeof tmp) return false;
+          	size_t n = 0;
+          	for (char *p = tmp; *p;) {
+          		while (*p == '/') p++;
+          		size_t l = strcspn(p, "/");
+          		if (!l) break;
+          		if (l == 2 && !memcmp(p, "..", 2)) {
+          			while (n && out[--n] != '/') {}
+          		} else if (!(l == 1 && *p == '.')) {
+          			if (n + l + 2 > PATHMAX - 8) return false;
+          			out[n++] = '/';
+          			memcpy(out + n, p, l);
+          			n += l;
+          		}
+          		p += l;
+          	}
+          	if (!n) out[n++] = '/';
+          	out[n] = 0;
+          	return true;
+          }
+
+          static void fs_path(const char *virt, char *out, size_t cap) { snprintf(out, cap, ROOT "%s", virt); }
+
+          static bool is_dir(const char *fs) {
+          	struct stat st;
+          	size_t n = strlen(fs);
+          	if (n && fs[n - 1] == '/') {
+          		DIR *d = opendir(fs);
+          		if (d) closedir(d);
+          		return d != NULL;
+          	}
+          	return !stat(fs, &st) && S_ISDIR(st.st_mode);
+          }
+
+          static void open_passive(ftp_t *s) {
+          	xfer_end(s, NULL);
+          	s->pasv = s_socket();
+          	if (s->pasv < 0) { reply(s, "%s", "425 Sin socket\r\n"); return; }
+          	struct sockaddr_in a;
+          	int port = 0, r = -1;
+          	for (int i = 0; i < 20 && r < 0; i++) {
+          		port = 50000 + port_seq++ % 2000;
+          		memset(&a, 0, sizeof a);
+          		a.sin_family = AF_INET;
+          		a.sin_port = htons(port);
+          		a.sin_addr.s_addr = htonl(INADDR_ANY);
+          		r = s_bind(s->pasv, &a);
+          	}
+          	if (r < 0 || s_listen(s->pasv) < 0 || s_nonblock(s->pasv) < 0) {
+          		s_close(&s->pasv);
+          		reply(s, "%s", "425 No se pudo abrir el puerto\r\n");
+          		return;
+          	}
+          	const unsigned char *ip = (const unsigned char *)&my_ip;
+          	char msg[80];
+          	snprintf(msg, sizeof msg, "227 Modo pasivo (%d,%d,%d,%d,%d,%d)\r\n", ip[0], ip[1], ip[2], ip[3], port >> 8, port & 255);
+          	reply(s, "%s", msg);
+          }
+
+          static void start_xfer(ftp_t *s, int kind, const char *virt) {
+          	char fs[PATHMAX + 8];
+          	fs_path(virt, fs, sizeof fs);
+          	if (s->pasv < 0 || s->xfer != X_NONE) { reply(s, "%s", "425 Use PASV primero\r\n"); return; }
+          	if (!(s->buf = malloc(BUF))) { reply(s, "%s", "451 Sin memoria\r\n"); return; }
+          	if (kind == X_RETR || kind == X_STOR) {
+          		if (env_now && env_now->before_sd_io && !sd_paused) { env_now->before_sd_io(); sd_paused = true; }
+          		if (kind == X_RETR) s->file = fopen(fs, "rb");
+          		else s->file = fopen(fs, s->rest ? "r+b" : "wb");
+          		if (!s->file || (s->rest && fseeko(s->file, (off_t)s->rest, SEEK_SET))) {
+          			s->xfer = kind == X_STOR ? X_NONE : kind;
+          			xfer_end(s, "550 No se pudo abrir\r\n");
+          			return;
+          		}
+          		snprintf(banner, sizeof banner, "FTP %s %.24s", kind == X_STOR ? "RECIBE" : "ENVIA", strrchr(virt, '/') + 1);
+          	} else {
+          		if (!(s->dir = opendir(fs))) { xfer_end(s, "550 No existe la carpeta\r\n"); return; }
+          		snprintf(s->dir_fs, sizeof s->dir_fs, "%s%s", fs, fs[strlen(fs) - 1] == '/' ? "" : "/");
+          	}
+          	s->xfer = kind;
+          	s->len = s->off = 0;
+          	reply(s, "%s", "150 Abriendo datos\r\n");
+          }
+
+          /* Devuelve true si avanzo algo. */
+          static bool xfer_step(ftp_t *s) {
+          	if (s->data < 0) {
+          		int c = s_accept(s->pasv);
+          		if (c < 0) {
+          			if (now_ms() - s->last > 30000) xfer_end(s, "425 Sin conexion de datos\r\n");
+          			return false;
+          		}
+          		s_nonblock(c);
+          		s->data = c;
+          		s_close(&s->pasv);
+          		s->last = now_ms();
+          	}
+          	if (s->xfer == X_STOR) {
+          		int r = s_recv(s->data, s->buf + s->len, BUF - s->len);
+          		if (s_again(r)) return false;
+          		if (r > 0) s->len += r;
+          		s->last = now_ms();
+          		if ((r <= 0 && s->len) || s->len == BUF) {
+          			if (fwrite(s->buf, 1, s->len, s->file) != (size_t)s->len) { xfer_end(s, "452 Disco lleno o error\r\n"); return false; }
+          			s->len = 0;
+          		}
+          		if (r <= 0) { xfer_end(s, r ? "426 Transferencia cortada\r\n" : "226 Recibido\r\n"); return false; }
+          		return true;
+          	}
+          	if (s->off == s->len) {
+          		s->off = s->len = 0;
+          		if (s->xfer == X_RETR) {
+          			s->len = (int)fread(s->buf, 1, BUF, s->file);
+          			if (!s->len) { xfer_end(s, ferror(s->file) ? "451 Error de lectura\r\n" : "226 Enviado\r\n"); return false; }
+          		} else {
+          			struct dirent *e;
+          			while (s->len < 4096 && (e = readdir(s->dir))) {
+          				if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+          				if (s->xfer == X_NLST) {
+          					s->len += snprintf((char *)s->buf + s->len, BUF - s->len, "%s\r\n", e->d_name);
+          					continue;
+          				}
+          				char p[PATHMAX * 2];
+          				struct stat st;
+          				memset(&st, 0, sizeof st);
+          				snprintf(p, sizeof p, "%s%s", s->dir_fs, e->d_name);
+          				if (stat(p, &st)) continue;
+          				s->len += snprintf((char *)s->buf + s->len, BUF - s->len, "%crw-rw-rw- 1 wii wii %llu Jan 01 2000 %s\r\n",
+          				                   S_ISDIR(st.st_mode) ? 'd' : '-', (unsigned long long)st.st_size, e->d_name);
+          			}
+          			if (!s->len) { xfer_end(s, "226 Lista enviada\r\n"); return false; }
+          		}
+          	}
+          	int n = s->len - s->off;
+          	int r = s_send(s->data, s->buf + s->off, n > SEND_MAX ? SEND_MAX : n);
+          	if (r > 0) { s->off += r; s->last = now_ms(); return true; }
+          	if (!s_again(r)) xfer_end(s, "426 Transferencia cortada\r\n");
+          	return false;
+          }
+
+          static void command(ftp_t *s, char *line) {
+          	char *arg = strchr(line, ' ');
+          	if (arg) *arg++ = 0;
+          	else arg = line + strlen(line);
+          	for (char *p = line; *p; p++) *p = (char)toupper((unsigned char)*p);
+          	char virt[PATHMAX], fs[PATHMAX + 8], num[96];
+          	struct stat st;
+          #define IS(x) (!strcmp(line, x))
+          	if (IS("USER")) reply(s, "%s", "331 Cualquier clave sirve\r\n");
+          	else if (IS("PASS")) reply(s, "%s", "230 Conectado\r\n");
+          	else if (IS("SYST")) reply(s, "%s", "215 UNIX Type: L8\r\n");
+          	else if (IS("FEAT")) reply(s, "%s", "211-Extensiones:\r\n SIZE\r\n REST STREAM\r\n UTF8\r\n211 Fin\r\n");
+          	else if (IS("TYPE") || IS("OPTS") || IS("NOOP") || IS("MODE") || IS("STRU") || IS("ALLO")) reply(s, "%s", "200 OK\r\n");
+          	else if (IS("PWD") || IS("XPWD")) reply(s, "257 \"%s\"\r\n", s->cwd);
+          	else if (IS("PASV")) open_passive(s);
+          	else if (IS("ABOR")) { xfer_end(s, NULL); reply(s, "%s", "226 Cancelado\r\n"); }
+          	else if (IS("QUIT")) { reply(s, "%s", "221 Adios\r\n"); s_send(s->ctl, s->out + s->out_off, s->out_len - s->out_off); drop(s); }
+          	else if (IS("LIST") || IS("NLST")) {
+          		while (*arg == '-') { arg += strcspn(arg, " "); while (*arg == ' ') arg++; }
+          		if (resolve(s, arg, virt)) start_xfer(s, IS("LIST") ? X_LIST : X_NLST, virt);
+          		else reply(s, "%s", "501 Ruta no valida\r\n");
+          	} else if (IS("REST")) {
+          		s->rest = strtoull(arg, NULL, 10);
+          		reply(s, "%s", "350 Continuar\r\n");
+          	} else if (IS("CDUP") || IS("CWD") || IS("SIZE") || IS("RETR") || IS("STOR") || IS("DELE") || IS("MKD") ||
+          	           IS("XMKD") || IS("RMD") || IS("XRMD") || IS("RNFR") || IS("RNTO")) {
+          		if (IS("CDUP")) arg = "..";
+          		if (!*arg || !resolve(s, arg, virt)) { reply(s, "%s", "501 Ruta no valida\r\n"); return; }
+          		fs_path(virt, fs, sizeof fs);
+          		if (IS("CWD") || IS("CDUP")) {
+          			if (is_dir(fs)) { strcpy(s->cwd, virt); reply(s, "%s", "250 OK\r\n"); }
+          			else reply(s, "%s", "550 No existe\r\n");
+          		} else if (IS("SIZE")) {
+          			if (!stat(fs, &st) && S_ISREG(st.st_mode)) {
+          				snprintf(num, sizeof num, "%llu", (unsigned long long)st.st_size);
+          				reply(s, "213 %s\r\n", num);
+          			} else reply(s, "%s", "550 No existe\r\n");
+          		} else if (IS("RETR")) start_xfer(s, X_RETR, virt);
+          		else if (IS("STOR")) start_xfer(s, X_STOR, virt);
+          		else if (IS("RNFR")) {
+          			if (!stat(fs, &st)) { strcpy(s->from, virt); reply(s, "%s", "350 Nuevo nombre\r\n"); }
+          			else reply(s, "%s", "550 No existe\r\n");
+          		} else {
+          			int r = -1;
+          			if (IS("DELE")) r = remove(fs);
+          			else if (IS("RMD") || IS("XRMD")) r = rmdir(fs);
+          			else if (IS("MKD") || IS("XMKD")) r = mkdir(fs, 0777);
+          			else if (*s->from) {
+          				char old[PATHMAX + 8];
+          				fs_path(s->from, old, sizeof old);
+          				r = rename(old, fs);
+          				*s->from = 0;
+          			}
+          			if (r) reply(s, "%s", "550 No se pudo\r\n");
+          			else {
+          				forget_lists();
+          				if (IS("MKD") || IS("XMKD")) reply(s, "257 \"%s\"\r\n", virt);
+          				else reply(s, "%s", "250 OK\r\n");
+          			}
+          		}
+          	} else reply(s, "%s", "502 No soportado\r\n");
+          #undef IS
+          }
+
+          static bool control_step(ftp_t *s) {
+          	if (s->out_off < s->out_len) {
+          		int r = s_send(s->ctl, s->out + s->out_off, s->out_len - s->out_off);
+          		if (r > 0) s->out_off += r;
+          		else if (!s_again(r)) { drop(s); return false; }
+          		if (s->out_off < s->out_len) return false;
+          		s->out_len = s->out_off = 0;
+          	}
+          	int r = s_recv(s->ctl, s->in + s->in_len, (int)sizeof s->in - 1 - s->in_len);
+          	if (r > 0) { s->in_len += r; s->last = now_ms(); }
+          	else if (!s_again(r)) { drop(s); return false; }
+          	s->in[s->in_len] = 0;
+          	char *nl = strchr(s->in, '\n');
+          	if (!nl) {
+          		if (s->in_len >= (int)sizeof s->in - 1) drop(s);
+          		return false;
+          	}
+          	char line[sizeof s->in];
+          	size_t used = nl - s->in + 1;
+          	memcpy(line, s->in, used);
+          	line[used - 1] = 0;
+          	line[strcspn(line, "\r")] = 0;
+          	s->in_len -= (int)used;
+          	memmove(s->in, s->in + used, s->in_len);
+          	command(s, line);
+          	return true;
+          }
+
+          static void slots_init(void) {
+          	if (slots_ready) return;
+          	for (int i = 0; i < SESSIONS; i++) ses[i].ctl = ses[i].pasv = ses[i].data = -1;
+          	slots_ready = true;
+          }
+
+          static bool marker(void) {
+          	FILE *f = fopen(MARKER, "rb");
+          	if (f) fclose(f);
+          	return f != NULL;
+          }
+
+          static void go_offline(void) {
+          	wiilink_shutdown();
+          	state = WL_STATE_OFFLINE;
+          	retry_at = now_ms() + 10000;
+          }
+
+          static void start_net(void) {
+          	state = WL_STATE_CONNECTING;
+          #ifdef HW_RVL
+          	net_deinit();
+          	s32 r = net_init_async(NULL, NULL);
+          	net_up = r >= 0 || r == -EBUSY;
+          	if (!net_up) go_offline();
+          #else
+          	net_up = true;
+          #endif
+          }
+
+          static void open_listener(void) {
+          #ifdef HW_RVL
+          	s32 st = net_get_status();
+          	if (st == -EBUSY) return;
+          	if (st || !(my_ip = net_gethostip())) { go_offline(); return; }
+          #else
+          	my_ip = inet_addr("127.0.0.1");
+          #endif
+          	struct sockaddr_in a;
+          	memset(&a, 0, sizeof a);
+          	a.sin_family = AF_INET;
+          	a.sin_port = htons(FTP_PORT);
+          	a.sin_addr.s_addr = htonl(INADDR_ANY);
+          	listener = s_socket();
+          	if (listener < 0 || s_bind(listener, &a) < 0 || s_listen(listener) < 0 || s_nonblock(listener) < 0) {
+          		go_offline();
+          		return;
+          	}
+          	const unsigned char *ip = (const unsigned char *)&my_ip;
+          	snprintf(ip_text, sizeof ip_text, "%d.%d.%d.%d", ip[0], ip[1], ip[2], ip[3]);
+          	state = WL_STATE_ONLINE;
+          }
+
+          void wiilink_init(void) {
+          	slots_init();
+          	if (listener >= 0 || state == WL_STATE_CONNECTING) return;
+          	if (!marker()) { state = WL_STATE_DISABLED; return; }
+          	start_net();
+          }
+
+          void wiilink_shutdown(void) {
+          	slots_init();
+          	for (int i = 0; i < SESSIONS; i++) drop(&ses[i]);
+          	s_close(&listener);
+          #ifdef HW_RVL
+          	if (net_up) net_deinit();
+          #endif
+          	net_up = false;
+          	if (sd_paused) {
+          		sd_paused = false;
+          		if (env_now && env_now->after_sd_io) env_now->after_sd_io();
+          	}
+          	ip_text[0] = banner[0] = 0;
+          	state = WL_STATE_DISABLED;
+          }
+
+          void wiilink_toggle_or_retry(void) {
+          	if (state == WL_STATE_ONLINE || state == WL_STATE_CONNECTING) {
+          		wiilink_shutdown();
+          		remove(MARKER);
+          	} else {
+          		mkdir(ROOT "/menu240", 0777);
+          		FILE *f = fopen(MARKER, "wb");
+          		if (f) fclose(f);
+          		state = WL_STATE_DISABLED;
+          		wiilink_init();
+          	}
+          }
+
+          void wiilink_poll(const wiilink_env_t *env) {
+          	env_now = env;
+          	slots_init();
+          	if (state == WL_STATE_OFFLINE) {
+          		if (now_ms() >= retry_at) start_net();
+          		return;
+          	}
+          	if (state == WL_STATE_CONNECTING) { open_listener(); return; }
+          	if (state != WL_STATE_ONLINE) return;
+
+          	int c = s_accept(listener);
+          	if (c >= 0) {
+          		int i = 0;
+          		while (i < SESSIONS && ses[i].ctl >= 0) i++;
+          		if (i == SESSIONS) {
+          			s_send(c, "421 Demasiadas conexiones\r\n", 27);
+          			s_close(&c);
+          		} else {
+          			ftp_t *s = &ses[i];
+          			memset(s, 0, sizeof *s);
+          			s->pasv = s->data = -1;
+          			s->ctl = c;
+          			strcpy(s->cwd, "/");
+          			s->last = now_ms();
+          			s_nonblock(c);
+          			reply(s, "%s", "220 Scanline FTP\r\n");
+          		}
+          	}
+
+          	uint64_t start = now_ms();
+          	bool more = true, moving = false;
+          	while (more && now_ms() - start < BUDGET_MS) {
+          		more = false;
+          		for (int i = 0; i < SESSIONS; i++) {
+          			ftp_t *s = &ses[i];
+          			if (s->ctl < 0) continue;
+          			if (control_step(s)) more = true;
+          			if (s->ctl >= 0 && s->xfer != X_NONE && xfer_step(s)) more = true;
+          		}
+          	}
+          	for (int i = 0; i < SESSIONS; i++) {
+          		ftp_t *s = &ses[i];
+          		if (s->ctl < 0) continue;
+          		if (s->xfer == X_RETR || s->xfer == X_STOR) moving = true;
+          		if (now_ms() - s->last > IDLE_MS) drop(s);
+          	}
+          	if (!moving) {
+          		banner[0] = 0;
+          		if (sd_paused) {
+          			sd_paused = false;
+          			if (env->after_sd_io) env->after_sd_io();
+          		}
+          	}
+          }
+
+          void wiilink_clock(char text[6], time_t rtc) {
+          	struct tm local;
+          	if (!localtime_r(&rtc, &local) || !strftime(text, 6, "%H:%M", &local)) strcpy(text, "--:--");
+          }
+
+          wiilink_state_t wiilink_state(void) { return state; }
+          const char *wiilink_ip_str(void) { return ip_text; }
+          const char *wiilink_status_label(void) {
+          	return state == WL_STATE_ONLINE ? "FTP: SI" : state == WL_STATE_CONNECTING ? "FTP: CONECTANDO" :
+          	       state == WL_STATE_OFFLINE ? "FTP: SIN RED" : "FTP: NO";
+          }
+          const char *wiilink_status_detail(void) {
+          	static char d[40];
+          	if (state == WL_STATE_ONLINE) { snprintf(d, sizeof d, "FTP %s", ip_text); return d; }
+          	return state == WL_STATE_CONNECTING ? "CONECTANDO AL WI-FI..." : state == WL_STATE_OFFLINE ? "SIN WI-FI" : "A PARA ACTIVAR";
+          }
+          bool wiilink_busy(void) {
+          	for (int i = 0; slots_ready && i < SESSIONS; i++)
+          		if (ses[i].ctl >= 0 && (ses[i].xfer == X_RETR || ses[i].xfer == X_STOR)) return true;
+          	return false;
+          }
+          bool wiilink_client_active(void) {
+          	for (int i = 0; slots_ready && i < SESSIONS; i++)
+          		if (ses[i].ctl >= 0) return true;
+          	return false;
+          }
+          const char *wiilink_banner(void) { return banner; }
+          wiilink_action_t wiilink_take_action(char *p, size_t n) {
+          	if (p && n) p[0] = 0;
+          	return WL_ACT_NONE;
+          }
+          unsigned wiilink_retry_attempts(void) { return 0; }
+          uint32_t wiilink_reconnect_count(void) { return 0; }
+          #endif
+          ''')
+          M = 'source/main.c'
+          sub(M, '{ "WIILINK",          "ACCESO INALAMBRICO",', '{ "FTP", "SERVIDOR FTP",')
+          sub(M, '"%s TOGGLE WIILINK"', '"%s FTP SI/NO"')
+          sub(M, 'ctitle = "WIILINK";', 'ctitle = "FTP";')
+          sub(M, '"ONLINE :24025"', 'wiilink_ip_str()')
+          sub(M, '"SHA-256 AUTH"', '"PUERTO 21"')
+          sub(M, '"WIRELESS SYNC"', '"SIN CLAVE"')
+          sub(M, '"AUTO-DISCOVERY"', '"MODO PASIVO"')
+          for f in (M, 'source/art_ui.h', 'source/engine_ui.h', 'source/online_wii.h'):
+              p = Path(f); p.write_text(p.read_text().replace('"WIILINK BUSY"', '"FTP OCUPADO"'))
+
+          # Sin aviso automatico de actualizacion
+          sub(M, 'static void bg_update_poll(void)\n{', 'static void bg_update_poll(void)\n{\n\treturn;')
+          # ===== No mostrar carpetas sin juegos =====
+          L = 'source/launch.c'
+          sub(L, 'static int walk(enum core core, char *path, int depth, rom_visitor visit)\n{',
+              r'''/* Se detiene en el primer juego que encuentre, aunque este en una subcarpeta. */
+          static int has_games(enum core core, char *path, int depth)
+          {
+          	if (depth > 24) return 0;
+          	DIR *d = opendir(path);
+          	if (!d) return 1; /* si no se puede leer, no ocultarla */
+          	size_t base = strlen(path);
+          	int found = 0;
+          	struct dirent *de;
+          	while (!found && (de = readdir(d))) {
+          		const char *name = de->d_name;
+          		if (*name == '.' || !strncasecmp(name, "[BIOS]", 6) || !strncmp(name, "Named_", 6)) continue;
+          		if (core == GENESIS && !strcasecmp(name, "Sega CD")) continue;
+          		if (base + 2 + strlen(name) > ROM_PATH) continue;
+          		path[base] = '/';
+          		strcpy(path + base + 1, name);
+          		struct stat st;
+          #ifdef _DIRENT_HAVE_D_STAT
+          		st = de->d_stat;
+          #else
+          		if (stat(path, &st)) continue;
+          #endif
+          		if (S_ISDIR(st.st_mode)) found = has_games(core, path, depth + 1);
+          		else found = st.st_size > 0 && allowed(core, name);
+          	}
+          	path[base] = 0;
+          	closedir(d);
+          	return found;
+          }
+
+          static int walk(enum core core, char *path, int depth, rom_visitor visit)
+          {''')
+          sub(L, 'if (browse_on && browsable(core)) { if (!visit(path, "/")) break; continue; }',
+              'if (browse_on && browsable(core)) { if (has_games(core, path, depth+1) && !visit(path, "/")) break; continue; }')
+          # Nombre nuevo para no usar listas guardadas que aun muestran carpetas vacias
+          sub(L, '%08x.txt', '%08x-v2.txt', 2)
           PY
           python3 ../hdd.py
       - name: Compilar y firmar
@@ -664,8 +1701,26 @@ jobs:
           cp src/dist/scanline.dol out/apps/menu240/factory.dol
           cp src/dist/scanline.sig out/apps/menu240/factory.sig
           sed -i 's#"sd:/#"usb:/#g' out/apps/retroarch-*/retroarch.cfg
-          cd out && zip -qr ../Scanline-HDD-v9.zip .
+          python3 - <<'PY'
+          import os, re, subprocess
+          os.makedirs('out/menu240/names', exist_ok=True)
+          src = open('src/source/art.c').read()
+          block = src[src.index('systems_art[CORES]'):]
+          block = block[:block.index('};')]
+          for name in sorted(set(re.findall(r'"([^"]+)"', block)) - {'MAME'}):
+              repo = name.replace(' ', '_')
+              url = 'https://github.com/libretro-thumbnails/%s.git' % repo
+              if subprocess.run(['git', 'clone', '-q', '--depth', '1', '--filter=blob:none', '--no-checkout', url, repo]).returncode:
+                  print('AVISO: sin lista para', name)
+                  continue
+              files = subprocess.check_output(['git', '-C', repo, '-c', 'core.quotepath=off', 'ls-tree', '-r', '--name-only', 'HEAD'], text=True)
+              names = {f.split('/', 1)[1][:-4] for f in files.splitlines()
+                       if f.startswith(('Named_Titles/', 'Named_Snaps/')) and f.endswith('.png')}
+              open('out/menu240/names/%s.txt' % name, 'w').write(''.join(n + '\n' for n in sorted(names)))
+              print(name, len(names))
+          PY
+          cd out && zip -qr ../Scanline-HDD-v13.zip .
       - uses: actions/upload-artifact@v4
         with:
-          name: Scanline-HDD-v9
-          path: Scanline-HDD-v9.zip
+          name: Scanline-HDD-v13
+          path: Scanline-HDD-v13.zip
