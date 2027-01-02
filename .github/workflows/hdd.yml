@@ -2032,46 +2032,59 @@ jobs:
           sub('source/launch.c', '"sd:/roms/sms", "sd:/apps/retroarch-sms/genesis_plus_gx_libretro_wii.dol"',
               '"sd:/roms/sms", GEN_DOL')
           sub('source/launch.c', '(core == GENESIS || core == SEGACD);', '(core == GENESIS || core == SEGACD || core == SMS);')
-          PY
-          python3 ../hdd.py
-      - name: Compilar y firmar
-        working-directory: src
-        run: |
-          pip install cryptography
-          openssl ecparam -name prime256v1 -genkey -noout -out ../key.pem
-          chmod 600 ../key.pem
-          openssl ec -in ../key.pem -pubout -out release.pub
-          sed -i 's/podman run --rm --userns=keep-id/docker run --rm --user "$(id -u):$(id -g)" -e HOME=\/tmp/; s/--network=none //' build.sh
-          bash build.sh
-          python3 scripts/sign.py ../key.pem
-      - name: Armar ZIP
-        run: |
-          curl -fL -o sd.zip https://github.com/joeltco/scanline/releases/download/v2.4.2/Scanline-2.4.2-SD.zip
-          unzip -q sd.zip -d out
-          cp src/boot.dol out/apps/menu240/boot.dol
-          cp src/dist/scanline.dol out/apps/menu240/factory.dol
-          cp src/dist/scanline.sig out/apps/menu240/factory.sig
-          sed -i 's#"sd:/#"usb:/#g' out/apps/retroarch-*/retroarch.cfg
-          python3 - <<'PY'
-          import os, re, subprocess
-          os.makedirs('out/menu240/names', exist_ok=True)
-          src = open('src/source/art.c').read()
-          block = src[src.index('systems_art[CORES]'):]
-          block = block[:block.index('};')]
-          for name in sorted(set(re.findall(r'"([^"]+)"', block)) - {'MAME'}):
-              repo = name.replace(' ', '_')
-              url = 'https://github.com/libretro-thumbnails/%s.git' % repo
-              if subprocess.run(['git', 'clone', '-q', '--depth', '1', '--filter=blob:none', '--no-checkout', url, repo]).returncode:
-                  print('AVISO: sin lista para', name)
-                  continue
-              files = subprocess.check_output(['git', '-C', repo, '-c', 'core.quotepath=off', 'ls-tree', '-r', '--name-only', 'HEAD'], text=True)
-              names = {f.split('/', 1)[1][:-4] for f in files.splitlines()
-                       if f.startswith(('Named_Titles/', 'Named_Snaps/')) and f.endswith('.png')}
-              open('out/menu240/names/%s.txt' % name, 'w').write(''.join(n + '\n' for n in sorted(names)))
-              print(name, len(names))
-          PY
-          cd out && zip -qr ../Scanline-HDD-v16.zip .
-      - uses: actions/upload-artifact@v4
-        with:
-          name: Scanline-HDD-v16
-          path: Scanline-HDD-v16.zip
+          # ===== v17: la descarga masiva reintenta y anota lo que falla =====
+          A = 'source/art.c'
+          # nombres.txt no funcionaba: cortaba cada linea en la primera r o n
+          sub(A, r'strcspn(line, "\\r\\n")', r'strcspn(line, "\r\n")')
+          # Si una lista no se pudo leer, volver a intentarlo
+          sub(A, 'if (fz_core != core) {', 'if (fz_core != core || !fz_list) {')
+
+          # Seguir enlaces (un texto con el nombre del png real)
+          sub(A, '  return n > 0 && decode(n) ? n : 0;\n', r'''  static int saltos;
+            if (saltos < 2 && n > 4 && n < 200 && png_data[0] != 0x89 && !memcmp(png_data + n - 4, ".png", 4)) {
+              char real[200];
+              snprintf(real, sizeof real, "%.*s", n - 4, (const char *)png_data);
+              saltos++;
+              int r = art_probar(real, slot);
+              saltos--;
+              return r;
+            }
+            return n > 0 && decode(n) ? n : 0;
+          ''')
+
+          sub(A, 'static int visit(const char *path, const char *title) {\n', r'''/* Espera 3 s y pide de nuevo la misma imagen */
+          static int art_reintentar(const char *name, int slot) {
+            for (int j = 0; j < 60 && !art.stop; j++)
+              usleep(50000);
+            return art_probar(name, slot);
+          }
+
+          static void art_anotar(const char *tipo, const char *path, const char *nombre, int codigo) {
+            FILE *f = fopen("sd:/menu240/descargas.log", "a");
+            if (!f)
+              return;
+            fprintf(f, "%s | %s | %s | %d\n", tipo, path, nombre, codigo);
+            fclose(f);
+          }
+
+          static int visit(const char *path, const char *title) {
+          ''')
+
+          # Reintentar el nombre correcto ANTES de probar otros parecidos
+          sub(A, '    int bien = n > 0 && decode(n);\n    if (!bien && !art_forzado_ruta) {\n',
+              '    int bien = n > 0 && decode(n);\n'
+              '    if (!bien && have && !art_forzado_ruta) {\n'
+              '      int r = art_reintentar(found, slot);\n'
+              '      if (r < 0)\n        return 0;\n'
+              '      if (r) {\n        n = r;\n        bien = 1;\n      }\n'
+              '    }\n'
+              '    if (!bien && !art_forzado_ruta) {\n')
+
+          sub(A, '    if (!bien) {\n      art.missed++;\n',
+              '    if (!bien && !have && nalt > 0 && !art_forzado_ruta) {\n'
+              '      int r = art_reintentar(alt[0].nombre, slot);\n'
+              '      if (r < 0)\n        return 0;\n'
+              '      if (r) {\n        n = r;\n        bien = 1;\n      }\n'
+              '    }\n'
+              '    if (!bien) {\n'
+              '      art_anotar(slot ? "captura" : "
